@@ -53,7 +53,7 @@ impl fmt::Display for Rejection {
     }
 }
 
-/// Step 1: the browser that finishes the login must be the one that started
+/// The browser that finishes the login must be the one that started
 /// it. Compared in constant time.
 pub fn match_state(cookie: Option<&str>, query: Option<&str>) -> Result<LoginState, Rejection> {
     let cookie = cookie.ok_or(Rejection::NoLoginCookie)?;
@@ -64,7 +64,7 @@ pub fn match_state(cookie: Option<&str>, query: Option<&str>) -> Result<LoginSta
     LoginState::parse(query).ok_or(Rejection::StateMismatch)
 }
 
-/// Step 2: what `take_login` returned must exist and still be within its TTL.
+/// What `take_login` returned must exist and still be within its TTL.
 pub fn accept_login(
     login: Option<PendingLogin>,
     now: UnixMillis,
@@ -76,7 +76,7 @@ pub fn accept_login(
     Ok(login)
 }
 
-/// Steps 3 and 4: the OP's own error, then RFC 9207. Returns the code.
+/// The OP's own error, then RFC 9207. Returns the code.
 pub fn check_response<'a>(
     query: &'a CallbackQuery,
     issuer: &str,

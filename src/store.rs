@@ -11,7 +11,7 @@ use crate::session::{LoginState, PendingLogin, Session, SessionId, UnixMillis};
 pub struct StoreError(#[source] pub Box<dyn std::error::Error + Send + Sync>);
 
 /// Storage for the BFF. The core checks `expires_at` itself, so a store may
-/// use its own TTL only to clean up, which can lag behind (DynamoDB's does).
+/// use its own TTL only to clean up, which can lag behind.
 #[async_trait]
 pub trait SessionStore: Send + Sync {
     async fn put_login(&self, state: &LoginState, login: PendingLogin) -> Result<(), StoreError>;

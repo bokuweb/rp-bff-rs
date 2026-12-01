@@ -30,8 +30,6 @@ pub const CLIENT_ID: &str = "test-client";
 pub const CLIENT_SECRET: &str = "test-secret";
 pub const SUB: &str = "user-123";
 
-// ---------------------------------------------------------------- fake OP
-
 struct TestKey {
     kid: &'static str,
     encoding: EncodingKey,
@@ -334,8 +332,6 @@ async fn token(
     .into_response()
 }
 
-// ---------------------------------------------------------------- browser
-
 pub struct Resp {
     pub status: StatusCode,
     pub headers: HeaderMap,
@@ -449,8 +445,6 @@ fn authority(url: &str) -> String {
         u.port_or_known_default().unwrap()
     )
 }
-
-// ---------------------------------------------------------------- RP
 
 #[derive(Clone)]
 pub struct Opts {

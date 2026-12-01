@@ -152,7 +152,6 @@ impl Provider {
         self.issuer.as_str()
     }
 
-    /// Whether the OP promised to send `iss` on every authorization response.
     pub fn iss_param_supported(&self) -> bool {
         self.iss_param_supported
     }

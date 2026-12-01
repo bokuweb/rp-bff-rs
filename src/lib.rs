@@ -87,7 +87,7 @@ impl Bff {
         })
     }
 
-    /// Step 1 of the flow: the authorize URL, and the `state` for the login cookie.
+    /// The authorize URL, and the `state` for the login cookie.
     pub(crate) async fn start_login(
         &self,
         return_to: ReturnTo,
@@ -109,7 +109,7 @@ impl Bff {
         Ok((auth.url, state))
     }
 
-    /// Step 2 of the flow, in the order the design gives. `previous` is the
+    /// Finishes a login. `previous` is the
     /// session the browser already had; it is dropped once the new one exists.
     pub(crate) async fn finish_login(
         &self,

@@ -32,10 +32,11 @@ impl UnixMillis {
     }
 }
 
-const TOKEN_LEN: usize = 43; // 32 bytes, base64url without padding
+const TOKEN_BYTES: usize = 32;
+const TOKEN_LEN: usize = (TOKEN_BYTES * 8).div_ceil(6);
 
 fn random_token() -> String {
-    let mut bytes = [0u8; 32];
+    let mut bytes = [0u8; TOKEN_BYTES];
     rand::rng().fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
 }

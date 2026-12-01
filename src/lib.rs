@@ -33,7 +33,7 @@ use std::sync::Arc;
 use tracing::warn;
 use url::Url;
 
-pub use axum::AuthSession;
+pub use axum::{AuthRejection, AuthSession};
 pub use config::{ClientAuth, Config, ConfigError};
 pub use provider::ProviderError;
 pub use session::{LoginState, PendingLogin, ReturnTo, Session, SessionId, UnixMillis};
@@ -52,12 +52,6 @@ struct Inner {
     config: Config,
     provider: Provider,
     store: Arc<dyn SessionStore>,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error(transparent)]
-    Provider(#[from] ProviderError),
 }
 
 pub(crate) enum CallbackError {
@@ -79,7 +73,10 @@ impl From<StoreError> for CallbackError {
 
 impl Bff {
     /// Fetches the OP's discovery document and JWKS.
-    pub async fn discover(config: Config, store: Arc<dyn SessionStore>) -> Result<Self, Error> {
+    pub async fn discover(
+        config: Config,
+        store: Arc<dyn SessionStore>,
+    ) -> Result<Self, ProviderError> {
         let provider = Provider::discover(&config).await?;
         Ok(Self {
             inner: Arc::new(Inner {

@@ -53,6 +53,11 @@ Cookie はどちらも `Path=/; Secure; HttpOnly; SameSite=Lax` です。
 
 callback で失敗したときの応答は、理由を区別しない 400 にします。理由は `tracing` で残します。
 
+### CSRF についての注意
+
+- 別サイトからの `POST /auth/logout` は Cookie を運ばない（SameSite=Lax）ので、`id_token_hint` を付けずに OP の `end_session_endpoint` へ送り返すだけです。確認を出すかどうかは OP が決めます
+- `AuthSession` の後ろにあるアプリの route は、CSRF 対策を SameSite=Lax だけに頼っています。状態を変える route では、`Sec-Fetch-Site` やカスタムヘッダーなども確かめてください
+
 ## 入れないもの（v1）
 
 | 入れない | 理由 |

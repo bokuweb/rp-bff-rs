@@ -42,6 +42,8 @@ let app: axum::Router = axum::Router::<Bff>::new()
 
 アプリのハンドラは `AuthSession` を引数に取れば、ログインしていないときに 401 を返せます。`AuthSession::session()` から ID token の claims と access token を読めます。
 
+別サイトからの `POST /auth/logout` は Cookie を運ばないので、`id_token_hint` なしで OP の `end_session_endpoint` へ送り返すだけです（確認を出すかは OP が決めます）。また `AuthSession` の後ろの route は CSRF 対策を SameSite=Lax だけに頼るので、状態を変える route では `Sec-Fetch-Site` やカスタムヘッダーなども確かめてください。
+
 client の認証は既定で `client_secret_basic` です。`Config::client_auth(ClientAuth::Post)` で `client_secret_post` にできます。
 
 ## store

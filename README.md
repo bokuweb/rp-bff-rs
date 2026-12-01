@@ -59,3 +59,7 @@ REDIRECT_URI=http://localhost:8080/auth/callback PORT=8080 \
 ```
 
 `http://localhost:8080/auth/login?return_to=/me` を開くと、ログインした後に `/me` が claims を返します。issuer と URI は https が必須で、http は loopback のホストだけ受けます。
+
+## 本物の OP での確認
+
+`e2e/run.sh basic`（または `post`）で、`examples/basic` を [oidc-provider](https://github.com/panva/node-oidc-provider)（OpenID 認定の Node 実装）につなぎ、ログイン、保護された route、callback の再送の拒否、ログアウトまでを通します。Node が要ります。

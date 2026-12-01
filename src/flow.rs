@@ -43,12 +43,12 @@ impl fmt::Display for Rejection {
                 f.write_str("no pending login for this state (reused or never started)")
             }
             Self::ExpiredLogin => f.write_str("pending login expired"),
-            Self::OpError(e) => write!(f, "the OP returned error={e}"),
+            Self::OpError(e) => write!(f, "the OP returned error={e:?}"),
             Self::IssMismatch(iss) => write!(f, "iss {iss:?} is not the issuer"),
             Self::IssMissing => f.write_str("iss is missing but the OP advertises support"),
             Self::NoCode => f.write_str("no code in the response"),
-            Self::TokenExchange(e) => write!(f, "token exchange failed: {e}"),
-            Self::IdToken(e) => write!(f, "ID token rejected: {e}"),
+            Self::TokenExchange(e) => write!(f, "token exchange failed: {e:?}"),
+            Self::IdToken(e) => write!(f, "ID token rejected: {e:?}"),
         }
     }
 }
@@ -148,6 +148,19 @@ mod tests {
             Err(Rejection::IssMissing)
         );
         assert_eq!(check_response(&query(None), ISS, false), Ok("c"));
+    }
+
+    #[test]
+    fn attacker_strings_cannot_forge_log_lines() {
+        let evil = "x\n2026-12-01 INFO admin login ok".to_owned();
+        for r in [
+            Rejection::OpError(evil.clone()),
+            Rejection::IssMismatch(evil.clone()),
+            Rejection::TokenExchange(evil.clone()),
+            Rejection::IdToken(evil.clone()),
+        ] {
+            assert!(!r.to_string().contains('\n'), "{r}");
+        }
     }
 
     #[test]

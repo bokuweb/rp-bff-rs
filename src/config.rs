@@ -33,7 +33,7 @@ pub enum ConfigError {
 }
 
 /// Settings of the relying party, checked once at construction.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     /// Exactly as configured: the `iss` check is a string comparison.
     pub(crate) issuer: String,
@@ -45,6 +45,22 @@ pub struct Config {
     pub(crate) post_logout_redirect_uri: Option<Url>,
     pub(crate) login_ttl: Duration,
     pub(crate) session_ttl: Duration,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("issuer", &self.issuer)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"[redacted]")
+            .field("redirect_uri", &self.redirect_uri)
+            .field("client_auth", &self.client_auth)
+            .field("scopes", &self.scopes)
+            .field("post_logout_redirect_uri", &self.post_logout_redirect_uri)
+            .field("login_ttl", &self.login_ttl)
+            .field("session_ttl", &self.session_ttl)
+            .finish()
+    }
 }
 
 impl Config {
@@ -144,5 +160,24 @@ fn is_loopback(url: &Url) -> bool {
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
         Some(Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_does_not_print_the_client_secret() {
+        let config = Config::new(
+            "https://op.example",
+            "id",
+            "SUPER-SECRET",
+            "https://app.example/cb",
+        )
+        .unwrap();
+        let shown = format!("{config:?}");
+        assert!(!shown.contains("SUPER-SECRET"), "{shown}");
+        assert!(shown.contains("client_id"), "{shown}");
     }
 }

@@ -1,3 +1,58 @@
 # rp-bff-rs
 
-OIDC の RP として動く BFF（Backend for Frontend）の Rust crate です。
+axum のアプリを OIDC の RP（Relying Party）にする crate です。BFF（Backend for Frontend）の形で動きます。
+
+- ブラウザが持つのは `__Host-bff-session` の Cookie に入ったセッション ID だけで、token はサーバー側の store に置きます
+- ログインは authorization code フローだけで、`nonce` と PKCE（S256）を必ず付けます
+- callback では、state と login Cookie の一致、1 回限りの使用、RFC 9207 の `iss`、ID token の署名（RS256）、`iss`、`aud`、`exp`、`nonce` を確かめます
+- OP が鍵を更新したときは、JWKS を 1 回だけ取り直して確かめ直します
+
+fraim-auth を直接の OP として使うために作りましたが、中身は標準の OIDC だけです。設計は [docs/design.md](docs/design.md) にあります。
+
+## 使い方
+
+```rust
+use std::sync::Arc;
+use rp_bff::{AuthSession, Bff, Config, MemoryStore};
+
+let config = Config::new(
+    "https://auth.example.com",              // issuer（discovery の issuer と完全一致）
+    "client-id",
+    "client-secret",
+    "https://app.example.com/auth/callback", // redirect_uri。このパスに callback が付く
+)?
+.post_logout_redirect_uri("https://app.example.com/")?;
+
+let bff = Bff::discover(config, Arc::new(MemoryStore::new())).await?;
+let app: axum::Router = axum::Router::<Bff>::new()
+    .route("/me", axum::routing::get(|auth: AuthSession| async move { auth.sub().to_owned() }))
+    .merge(bff.router())
+    .with_state(bff);
+```
+
+`bff.router()` が足す route：
+
+| route | 動き |
+|---|---|
+| `GET /auth/login?return_to=/path` | OP の authorize へ 303。`return_to` はサイト内のパスだけを受け、それ以外は `/` にする |
+| `GET <redirect_uri のパス>` | code を token に交換し、新しいセッションを作って `return_to` へ 303。失敗は理由を区別しない 400（理由は `tracing` に出す） |
+| `POST /auth/logout` | セッションを消し、OP の `end_session_endpoint` へ 303（RP-Initiated Logout 1.0） |
+| `GET /auth/session` | `{"sub": …, "claims": {…}}`。セッションが無ければ 401 |
+
+アプリのハンドラは `AuthSession` を引数に取れば、ログインしていないときに 401 を返せます。`AuthSession::session()` から ID token の claims と access token を読めます。
+
+client の認証は既定で `client_secret_basic` です。`Config::client_auth(ClientAuth::Post)` で `client_secret_post` にできます。
+
+## store
+
+`MemoryStore` は 1 プロセスの中だけで持つので、開発とテスト向けです。複数のプロセスで動かすときは、`SessionStore` を DynamoDB などで実装してください。`take_login` は「読んで消す」を不可分に行う必要があります（code の使い回しの拒否がこれに依っています）。期限は crate が `expires_at` で確かめるので、store の TTL は掃除のためだけに使えば足ります。
+
+## 例
+
+```bash
+ISSUER=https://auth.example.com CLIENT_ID=app CLIENT_SECRET=secret \
+REDIRECT_URI=http://localhost:8080/auth/callback PORT=8080 \
+  cargo run --example basic
+```
+
+`http://localhost:8080/auth/login?return_to=/me` を開くと、ログインした後に `/me` が claims を返します。issuer と URI は https が必須で、http は loopback のホストだけ受けます。

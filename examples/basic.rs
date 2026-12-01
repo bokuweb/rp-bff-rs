@@ -6,7 +6,7 @@
 //!   cargo run --example basic
 //! ```
 //!
-//! Optional: `CLIENT_AUTH=post` (default `basic`), `SCOPES="openid profile email"`,
+//! Optional: `CLIENT_AUTH=post` (default `basic`), `SCOPES="profile email"` (`openid` is always sent),
 //! `POST_LOGOUT_REDIRECT_URI`.
 //!
 //! Then open `http://localhost:8080/auth/login?return_to=/me`.

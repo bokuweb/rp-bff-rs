@@ -53,7 +53,7 @@ async fn happy_path() {
     assert_eq!(q["response_type"], "code");
     assert_eq!(q["client_id"], CLIENT_ID);
     assert_eq!(q["redirect_uri"], rp.url("/auth/callback"));
-    assert!(q["scope"].split(' ').any(|s| s == "openid"));
+    assert_eq!(q["scope"], "openid");
     assert!(!q["state"].is_empty());
     assert!(!q["nonce"].is_empty());
     assert_eq!(q["code_challenge_method"], "S256");

@@ -76,7 +76,7 @@ impl Config {
             client_secret: client_secret.to_owned(),
             redirect_uri,
             client_auth: ClientAuth::Basic,
-            scopes: vec!["openid".to_owned()],
+            scopes: Vec::new(),
             post_logout_redirect_uri: None,
             login_ttl: Duration::from_secs(10 * 60),
             session_ttl: Duration::from_secs(8 * 60 * 60),
@@ -88,15 +88,15 @@ impl Config {
         self
     }
 
-    /// Scopes to request. `openid` is always included.
+    /// Scopes to request besides `openid`, which is always sent.
     pub fn scopes<I, S>(mut self, scopes: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.scopes = vec!["openid".to_owned()];
+        self.scopes = Vec::new();
         for scope in scopes.into_iter().map(Into::into) {
-            if !self.scopes.contains(&scope) {
+            if scope != "openid" && !self.scopes.contains(&scope) {
                 self.scopes.push(scope);
             }
         }

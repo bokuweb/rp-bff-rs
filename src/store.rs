@@ -28,15 +28,29 @@ pub trait SessionStore: Send + Sync {
 
 /// In-process store. Sessions are lost on restart and not shared between
 /// instances, so use it for development and tests, or a single instance.
+const SWEEP_MIN: usize = 1024;
+
 #[derive(Default)]
 pub struct MemoryStore {
     inner: Mutex<Inner>,
 }
 
-#[derive(Default)]
 struct Inner {
     logins: HashMap<String, PendingLogin>,
+    /// Sweep expired logins once the map reaches this size. Doubling it after
+    /// each sweep keeps `put_login` amortized O(1) under a flood.
+    login_sweep_at: usize,
     sessions: HashMap<String, Session>,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            logins: HashMap::new(),
+            login_sweep_at: SWEEP_MIN,
+            sessions: HashMap::new(),
+        }
+    }
 }
 
 impl MemoryStore {
@@ -56,7 +70,10 @@ impl SessionStore for MemoryStore {
     async fn put_login(&self, state: &LoginState, login: PendingLogin) -> Result<(), StoreError> {
         let now = UnixMillis::now();
         let mut inner = self.lock();
-        inner.logins.retain(|_, l| !l.expires_at.has_passed(now));
+        if inner.logins.len() >= inner.login_sweep_at {
+            inner.logins.retain(|_, l| !l.expires_at.has_passed(now));
+            inner.login_sweep_at = (inner.logins.len() * 2).max(SWEEP_MIN);
+        }
         inner.logins.insert(state.as_str().to_owned(), login);
         Ok(())
     }
@@ -97,6 +114,64 @@ mod tests {
             return_to: ReturnTo::root(),
             expires_at: UnixMillis::now().after(Duration::from_secs(60)),
         }
+    }
+
+    fn expired_login() -> PendingLogin {
+        PendingLogin {
+            expires_at: UnixMillis(1),
+            ..login()
+        }
+    }
+
+    #[tokio::test]
+    async fn put_login_does_not_sweep_below_the_threshold() {
+        let store = MemoryStore::new();
+        for _ in 0..10 {
+            store
+                .put_login(&LoginState::generate(), expired_login())
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.lock().logins.len(), 10);
+    }
+
+    #[tokio::test]
+    async fn expired_logins_are_swept_once_the_map_grows_past_the_threshold() {
+        let store = MemoryStore::new();
+        for _ in 0..SWEEP_MIN {
+            store
+                .put_login(&LoginState::generate(), expired_login())
+                .await
+                .unwrap();
+        }
+        store
+            .put_login(&LoginState::generate(), login())
+            .await
+            .unwrap();
+        assert_eq!(store.lock().logins.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_threshold_doubles_when_a_sweep_frees_little() {
+        let store = MemoryStore::new();
+        for _ in 0..SWEEP_MIN {
+            store
+                .put_login(&LoginState::generate(), login())
+                .await
+                .unwrap();
+        }
+        // The sweep found nothing to remove, so the next one waits.
+        store
+            .put_login(&LoginState::generate(), login())
+            .await
+            .unwrap();
+        for _ in 0..SWEEP_MIN / 2 {
+            store
+                .put_login(&LoginState::generate(), expired_login())
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.lock().logins.len(), SWEEP_MIN + 1 + SWEEP_MIN / 2);
     }
 
     #[tokio::test]

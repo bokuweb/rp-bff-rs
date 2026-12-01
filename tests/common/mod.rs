@@ -1,0 +1,544 @@
+//! Test harness: a fake OP, a cookie-aware "browser", and the RP under test.
+#![allow(dead_code)]
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use axum::{
+    Form, Json, Router,
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use rp_bff::{AuthSession, Bff, ClientAuth, Config, MemoryStore};
+use rsa::{RsaPrivateKey, pkcs8::DecodePrivateKey, traits::PublicKeyParts};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use tokio::net::TcpListener;
+use url::Url;
+
+pub const CLIENT_ID: &str = "test-client";
+pub const CLIENT_SECRET: &str = "test-secret";
+pub const SUB: &str = "user-123";
+
+// ---------------------------------------------------------------- fake OP
+
+struct TestKey {
+    kid: &'static str,
+    encoding: EncodingKey,
+    n: String,
+    e: String,
+}
+
+impl TestKey {
+    fn load(kid: &'static str, pem: &str) -> Self {
+        let private = RsaPrivateKey::from_pkcs8_pem(pem).unwrap();
+        Self {
+            kid,
+            encoding: EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap(),
+            n: URL_SAFE_NO_PAD.encode(private.n().to_bytes_be()),
+            e: URL_SAFE_NO_PAD.encode(private.e().to_bytes_be()),
+        }
+    }
+
+    fn jwk(&self) -> serde_json::Value {
+        json!({"kty": "RSA", "use": "sig", "alg": "RS256", "kid": self.kid, "n": self.n, "e": self.e})
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IssParam {
+    Correct,
+    Wrong,
+    Omit,
+}
+
+#[derive(Clone)]
+pub struct Behavior {
+    /// What the authorize endpoint puts in the `iss` parameter.
+    pub iss_param: IssParam,
+    /// Answer the authorize request with this `error` instead of a code.
+    pub error: Option<String>,
+    /// Put this nonce in the ID token instead of the one the RP sent.
+    pub nonce_override: Option<String>,
+    /// Index into the key list that signs ID tokens.
+    pub signing_key: usize,
+    /// Indexes of the keys the JWKS endpoint serves.
+    pub jwks_keys: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TokenRequest {
+    pub authorization: Option<String>,
+    pub form: HashMap<String, String>,
+    pub pkce_verified: bool,
+}
+
+struct CodeEntry {
+    nonce: String,
+    challenge: String,
+    redirect_uri: String,
+}
+
+struct OpState {
+    issuer: String,
+    expect_auth: ClientAuth,
+    advertise_iss: bool,
+    keys: Vec<TestKey>,
+    behavior: Mutex<Behavior>,
+    authorize_requests: Mutex<Vec<HashMap<String, String>>>,
+    token_requests: Mutex<Vec<TokenRequest>>,
+    issued_id_tokens: Mutex<Vec<String>>,
+    codes: Mutex<HashMap<String, CodeEntry>>,
+    next_code: AtomicUsize,
+    jwks_hits: AtomicUsize,
+}
+
+#[derive(Clone)]
+pub struct FakeOp {
+    pub issuer: String,
+    state: Arc<OpState>,
+}
+
+impl FakeOp {
+    pub async fn start(expect_auth: ClientAuth, advertise_iss: bool) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let state = Arc::new(OpState {
+            issuer: issuer.clone(),
+            expect_auth,
+            advertise_iss,
+            keys: vec![
+                TestKey::load("k1", include_str!("../fixtures/key1.pem")),
+                TestKey::load("k2", include_str!("../fixtures/key2.pem")),
+            ],
+            behavior: Mutex::new(Behavior {
+                iss_param: IssParam::Correct,
+                error: None,
+                nonce_override: None,
+                signing_key: 0,
+                jwks_keys: vec![0],
+            }),
+            authorize_requests: Mutex::default(),
+            token_requests: Mutex::default(),
+            issued_id_tokens: Mutex::default(),
+            codes: Mutex::default(),
+            next_code: AtomicUsize::new(1),
+            jwks_hits: AtomicUsize::new(0),
+        });
+        let app = Router::new()
+            .route("/.well-known/openid-configuration", get(discovery))
+            .route("/jwks", get(jwks))
+            .route("/authorize", get(authorize))
+            .route("/token", post(token))
+            .route("/logout", get(|| async { "bye" }))
+            .with_state(state.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self { issuer, state }
+    }
+
+    pub fn set(&self, f: impl FnOnce(&mut Behavior)) {
+        f(&mut self.state.behavior.lock().unwrap());
+    }
+
+    pub fn authorize_requests(&self) -> Vec<HashMap<String, String>> {
+        self.state.authorize_requests.lock().unwrap().clone()
+    }
+
+    pub fn token_requests(&self) -> Vec<TokenRequest> {
+        self.state.token_requests.lock().unwrap().clone()
+    }
+
+    pub fn last_id_token(&self) -> String {
+        self.state
+            .issued_id_tokens
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap()
+    }
+
+    pub fn jwks_hits(&self) -> usize {
+        self.state.jwks_hits.load(Ordering::SeqCst)
+    }
+}
+
+async fn discovery(State(op): State<Arc<OpState>>) -> Json<serde_json::Value> {
+    let i = &op.issuer;
+    Json(json!({
+        "issuer": i,
+        "authorization_endpoint": format!("{i}/authorize"),
+        "token_endpoint": format!("{i}/token"),
+        "jwks_uri": format!("{i}/jwks"),
+        "end_session_endpoint": format!("{i}/logout"),
+        "response_types_supported": ["code"],
+        "subject_types_supported": ["public"],
+        "id_token_signing_alg_values_supported": ["RS256"],
+        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
+        "authorization_response_iss_parameter_supported": op.advertise_iss,
+    }))
+}
+
+async fn jwks(State(op): State<Arc<OpState>>) -> Json<serde_json::Value> {
+    op.jwks_hits.fetch_add(1, Ordering::SeqCst);
+    let behavior = op.behavior.lock().unwrap().clone();
+    let keys: Vec<_> = behavior
+        .jwks_keys
+        .iter()
+        .map(|&i| op.keys[i].jwk())
+        .collect();
+    Json(json!({ "keys": keys }))
+}
+
+async fn authorize(
+    State(op): State<Arc<OpState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    op.authorize_requests.lock().unwrap().push(q.clone());
+    let behavior = op.behavior.lock().unwrap().clone();
+    let mut target = Url::parse(&q["redirect_uri"]).unwrap();
+    {
+        let mut pairs = target.query_pairs_mut();
+        if let Some(error) = &behavior.error {
+            pairs.append_pair("error", error);
+        } else {
+            let code = format!("code-{}", op.next_code.fetch_add(1, Ordering::SeqCst));
+            op.codes.lock().unwrap().insert(
+                code.clone(),
+                CodeEntry {
+                    nonce: q["nonce"].clone(),
+                    challenge: q["code_challenge"].clone(),
+                    redirect_uri: q["redirect_uri"].clone(),
+                },
+            );
+            pairs.append_pair("code", &code);
+        }
+        pairs.append_pair("state", &q["state"]);
+        match behavior.iss_param {
+            IssParam::Correct => {
+                pairs.append_pair("iss", &op.issuer);
+            }
+            IssParam::Wrong => {
+                pairs.append_pair("iss", "http://evil.example");
+            }
+            IssParam::Omit => {}
+        }
+    }
+    Redirect::to(target.as_str()).into_response()
+}
+
+async fn token(
+    State(op): State<Arc<OpState>>,
+    headers: HeaderMap,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let authorization = headers
+        .get(header::AUTHORIZATION)
+        .map(|v| v.to_str().unwrap().to_owned());
+    let invalid = |why: &str| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_grant", "error_description": why})),
+        )
+            .into_response()
+    };
+
+    let client_ok = match op.expect_auth {
+        ClientAuth::Basic => {
+            let expected = format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD
+                    .encode(format!("{CLIENT_ID}:{CLIENT_SECRET}"))
+            );
+            authorization.as_deref() == Some(&expected) && !form.contains_key("client_secret")
+        }
+        ClientAuth::Post => {
+            authorization.is_none()
+                && form.get("client_id").map(String::as_str) == Some(CLIENT_ID)
+                && form.get("client_secret").map(String::as_str) == Some(CLIENT_SECRET)
+        }
+    };
+
+    let entry = form
+        .get("code")
+        .and_then(|code| op.codes.lock().unwrap().remove(code));
+    let pkce_verified = match (&entry, form.get("code_verifier")) {
+        (Some(e), Some(v)) => URL_SAFE_NO_PAD.encode(Sha256::digest(v.as_bytes())) == e.challenge,
+        _ => false,
+    };
+    op.token_requests.lock().unwrap().push(TokenRequest {
+        authorization,
+        form: form.clone(),
+        pkce_verified,
+    });
+
+    if !client_ok {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "invalid_client"})),
+        )
+            .into_response();
+    }
+    let Some(entry) = entry else {
+        return invalid("unknown or used code");
+    };
+    if form.get("grant_type").map(String::as_str) != Some("authorization_code") {
+        return invalid("grant_type");
+    }
+    if form.get("redirect_uri") != Some(&entry.redirect_uri) {
+        return invalid("redirect_uri");
+    }
+    if !pkce_verified {
+        return invalid("code_verifier");
+    }
+
+    let behavior = op.behavior.lock().unwrap().clone();
+    let key = &op.keys[behavior.signing_key];
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some(key.kid.to_owned());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let claims = json!({
+        "iss": op.issuer,
+        "sub": SUB,
+        "aud": CLIENT_ID,
+        "iat": now,
+        "exp": now + 300,
+        "nonce": behavior.nonce_override.clone().unwrap_or(entry.nonce),
+        "email": "user@example.com",
+    });
+    let id_token = jsonwebtoken::encode(&header, &claims, &key.encoding).unwrap();
+    op.issued_id_tokens.lock().unwrap().push(id_token.clone());
+    Json(json!({
+        "access_token": "access-token-1",
+        "token_type": "Bearer",
+        "expires_in": 3600,
+        "id_token": id_token,
+    }))
+    .into_response()
+}
+
+// ---------------------------------------------------------------- browser
+
+pub struct Resp {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: String,
+}
+
+impl Resp {
+    pub fn location(&self) -> String {
+        self.headers
+            .get(header::LOCATION)
+            .unwrap_or_else(|| panic!("no Location in {} response", self.status))
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    pub fn set_cookies(&self) -> Vec<String> {
+        self.headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// The `Set-Cookie` line for `name`, if any.
+    pub fn set_cookie(&self, name: &str) -> Option<String> {
+        self.set_cookies()
+            .into_iter()
+            .find(|c| c.starts_with(&format!("{name}=")))
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::from_str(&self.body).unwrap()
+    }
+}
+
+/// A cookie jar per authority that ignores `Secure` (the tests run on http).
+#[derive(Clone)]
+pub struct Browser {
+    client: reqwest::Client,
+    pub jar: HashMap<String, HashMap<String, String>>,
+}
+
+impl Browser {
+    pub fn new() -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+            jar: HashMap::new(),
+        }
+    }
+
+    pub async fn get(&mut self, url: &str) -> Resp {
+        self.send(self.client.get(url), url).await
+    }
+
+    pub async fn post(&mut self, url: &str) -> Resp {
+        self.send(self.client.post(url), url).await
+    }
+
+    pub fn cookie(&self, url: &str, name: &str) -> Option<String> {
+        self.jar.get(&authority(url))?.get(name).cloned()
+    }
+
+    pub fn set_cookie(&mut self, url: &str, name: &str, value: &str) {
+        self.jar
+            .entry(authority(url))
+            .or_default()
+            .insert(name.to_owned(), value.to_owned());
+    }
+
+    async fn send(&mut self, req: reqwest::RequestBuilder, url: &str) -> Resp {
+        let authority = authority(url);
+        let mut req = req;
+        if let Some(cookies) = self.jar.get(&authority).filter(|c| !c.is_empty()) {
+            let line = cookies
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            req = req.header(header::COOKIE, line);
+        }
+        let res = req.send().await.unwrap();
+        let resp = Resp {
+            status: res.status(),
+            headers: res.headers().clone(),
+            body: res.text().await.unwrap(),
+        };
+        let jar = self.jar.entry(authority).or_default();
+        for line in resp.set_cookies() {
+            let mut parts = line.split(';').map(str::trim);
+            let (name, value) = parts.next().unwrap().split_once('=').unwrap();
+            let removed = parts.any(|p| p.eq_ignore_ascii_case("max-age=0"));
+            if removed {
+                jar.remove(name);
+            } else {
+                jar.insert(name.to_owned(), value.to_owned());
+            }
+        }
+        resp
+    }
+}
+
+fn authority(url: &str) -> String {
+    let u = Url::parse(url).unwrap();
+    format!(
+        "{}:{}",
+        u.host_str().unwrap(),
+        u.port_or_known_default().unwrap()
+    )
+}
+
+// ---------------------------------------------------------------- RP
+
+#[derive(Clone)]
+pub struct Opts {
+    pub client_auth: ClientAuth,
+    pub advertise_iss: bool,
+    pub login_ttl: Duration,
+    pub session_ttl: Duration,
+}
+
+impl Default for Opts {
+    fn default() -> Self {
+        Self {
+            client_auth: ClientAuth::Basic,
+            advertise_iss: true,
+            login_ttl: Duration::from_secs(600),
+            session_ttl: Duration::from_secs(3600),
+        }
+    }
+}
+
+pub struct Rp {
+    pub base: String,
+    pub op: FakeOp,
+}
+
+impl Rp {
+    pub async fn start(opts: Opts) -> Self {
+        let op = FakeOp::start(opts.client_auth, opts.advertise_iss).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let config = Config::new(
+            &op.issuer,
+            CLIENT_ID,
+            CLIENT_SECRET,
+            &format!("{base}/auth/callback"),
+        )
+        .unwrap()
+        .client_auth(opts.client_auth)
+        .login_ttl(opts.login_ttl)
+        .session_ttl(opts.session_ttl)
+        .post_logout_redirect_uri(&format!("{base}/"))
+        .unwrap();
+        let bff = Bff::discover(config, Arc::new(MemoryStore::new()))
+            .await
+            .expect("discovery against the fake OP");
+        let app = Router::new()
+            .route("/me", get(me))
+            .merge(bff.router())
+            .with_state(bff);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self { base, op }
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    pub fn login_url(&self, return_to: Option<&str>) -> String {
+        match return_to {
+            Some(r) => {
+                let q = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("return_to", r)
+                    .finish();
+                self.url(&format!("/auth/login?{q}"))
+            }
+            None => self.url("/auth/login"),
+        }
+    }
+
+    /// `GET /auth/login`, then the browser follows to the OP's authorize
+    /// endpoint. Returns the RP's login response and the callback URL the OP
+    /// redirected to.
+    pub async fn begin(&self, b: &mut Browser, return_to: Option<&str>) -> (Resp, String) {
+        let login = b.get(&self.login_url(return_to)).await;
+        assert_eq!(login.status, StatusCode::SEE_OTHER, "login: {}", login.body);
+        let authorized = b.get(&login.location()).await;
+        assert!(
+            authorized.status.is_redirection(),
+            "authorize: {}",
+            authorized.status
+        );
+        let callback = authorized.location();
+        (login, callback)
+    }
+
+    /// The whole login. Returns the callback response.
+    pub async fn login(&self, b: &mut Browser, return_to: Option<&str>) -> Resp {
+        let (_, callback) = self.begin(b, return_to).await;
+        b.get(&callback).await
+    }
+}
+
+async fn me(auth: AuthSession) -> String {
+    format!("hello {}", auth.sub())
+}

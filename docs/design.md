@@ -1,0 +1,68 @@
+# 設計
+
+## 目的
+
+fraim-auth（OIDC の OP）を、アプリが下流の Cognito pool を挟まずに直接使うための RP 側の部品です（fraim-auth の spike-results.md「決めること」の案 B）。アプリの Rust バックエンド（axum）に組み込み、BFF（Backend for Frontend）として振る舞います。
+
+- ブラウザに token を渡さない。ブラウザが持つのは `__Host-` の Cookie に入ったセッション ID だけで、token はサーバー側の store に置く
+- authorization code フローだけを使い、`nonce` と PKCE（S256）を必ず付ける
+- authorization response の `iss`（RFC 9207）を確かめる
+
+fraim-auth 専用の処理は入れず、標準の OIDC で書きます。そのため、ほかの OP（Entra ID など）にもつなげます。
+
+## 形
+
+```
+Bff（Clone。Arc の中身を共有）
+ ├─ Config            … 起動時に検証済みの設定
+ ├─ Provider          … discovery の結果と JWKS。鍵が見つからないときだけ JWKS を取り直す
+ ├─ dyn SessionStore  … PendingLogin と Session の置き場所。MemoryStore を同梱
+ └─ router()          … GET /auth/login、GET <redirect_uri のパス>、POST /auth/logout、GET /auth/session
+AuthSession           … アプリのハンドラが使う extractor。セッションが無ければ 401
+```
+
+コアのフローの判断（state の照合、`iss` の照合、期限）は axum に依存しない関数に置き、axum の層は Cookie とリダイレクトの組み立てだけをします。
+
+### データ
+
+| 型 | 中身 | 置き場所と寿命 |
+|---|---|---|
+| `PendingLogin` | `nonce`、`pkce_verifier`、`return_to`、`expires_at` | store に `state` をキーにして置く。既定 10 分。callback で取り出すと同時に消す（1 回限り） |
+| `Session` | `sub`、ID token の claims、ID token の生の文字列（ログアウトの `id_token_hint` 用）、access token とその期限、`expires_at` | store に `SessionId` をキーにして置く。既定 8 時間 |
+| `SessionId` | 32 バイトの乱数を base64url にしたもの | Cookie `__Host-bff-session` |
+| login Cookie | `state` | Cookie `__Host-bff-login`。ログインを始めたブラウザと callback を結び付ける（login CSRF 対策） |
+| `ReturnTo` | ログイン後に戻るパス。`/` で始まり、`//` や `/\` で始まらないものだけ | `PendingLogin` の中 |
+
+期限は store の TTL に頼らず、コアが `expires_at` で確かめます。DynamoDB の TTL の削除は遅れるためで、store の TTL は掃除のためだけに使います。
+
+Cookie はどちらも `Path=/; Secure; HttpOnly; SameSite=Lax` です。
+
+### 流れ
+
+1. `GET /auth/login?return_to=/x`：`state`、`nonce`、PKCE を作り、`PendingLogin` を store に置き、login Cookie を付けて OP の authorize へ 303 で送る
+2. `GET <callback>?code&state&iss`：
+   1. login Cookie の値と `state` を定数時間で比べる。無い・違うなら 400
+   2. `PendingLogin` を store から取り出して消す。無い・期限切れなら 400（使い回しの拒否）
+   3. `error` が来ていたら 400
+   4. `iss` があれば issuer と完全一致を求める。無い場合、discovery が `authorization_response_iss_parameter_supported: true` を出していれば 400
+   5. code を `code_verifier` 付きで token endpoint に交換する（client の認証は `client_secret_basic` か `client_secret_post`）
+   6. ID token の署名（RS256）、`iss`、`aud`、`exp`、`nonce` を確かめる。署名の鍵が JWKS に無いときは、JWKS を 1 回だけ取り直して確かめ直す（OP の鍵の更新に追従するため）
+   7. 新しい `SessionId` でセッションを作る（セッション固定の対策）。前のセッションの Cookie があれば、そのセッションは消す。login Cookie を消し、`return_to` へ 303
+3. `POST /auth/logout`：セッションを消して Cookie を消す。discovery に `end_session_endpoint` があれば、`id_token_hint`、`client_id`、`post_logout_redirect_uri` を付けてそこへ 303（RP-Initiated Logout 1.0）。無ければ `post_logout_redirect_uri` か `/` へ 303。GET にしないのは、`<img>` などで勝手にログアウトさせないため
+4. `GET /auth/session`：`{"sub": …, "claims": {…}}` を返す。無ければ 401。`Cache-Control: no-store`
+
+callback で失敗したときの応答は、理由を区別しない 400 にします。理由は `tracing` で残します。
+
+## 入れないもの（v1）
+
+| 入れない | 理由 |
+|---|---|
+| refresh token による更新 | fraim-auth は今のところ下流に refresh token を出す設計ではない。セッションが切れたら入り直す（OP 側のセッションが残っていれば画面は出ない） |
+| API へのプロキシ | アプリのバックエンド自身が BFF なので、ハンドラが `AuthSession` から直接 token を使えばよい |
+| DynamoDB の store | `SessionStore` を実装すれば足せる。必要になった利用者の側で足すか、後で feature として足す |
+| implicit / hybrid、`client_secret_jwt` など | fraim-auth が出さない |
+
+## 決めていないこと
+
+- fraim-auth の `/logout` は Cognito の形（`client_id` と `logout_uri`）で設計されている。この crate は RP-Initiated Logout 1.0 の形で送るので、fraim-auth が `end_session_endpoint` を discovery に出し、その形も受けるようにそろえる必要がある
+- `prompt=login` などを `/auth/login` から OP へ渡すか

@@ -40,6 +40,24 @@ let app: axum::Router = axum::Router::<Bff>::new()
 | `POST /auth/logout` | セッションを消し、OP の `end_session_endpoint` へ 303（RP-Initiated Logout 1.0） |
 | `GET /auth/session` | `{"sub": …, "claims": {…}}`。セッションが無ければ 401 |
 
+アプリが自分の state を持つときは、`FromRef` で `Bff` を取り出せるようにします。
+
+```rust
+#[derive(Clone)]
+struct AppState { bff: Bff, db: Db }
+
+impl axum::extract::FromRef<AppState> for Bff {
+    fn from_ref(s: &AppState) -> Self { s.bff.clone() }
+}
+
+async fn me(State(s): State<AppState>, auth: AuthSession) -> String { /* … */ }
+
+let app = Router::new()
+    .route("/me", get(me))
+    .merge(bff.router())
+    .with_state(AppState { bff, db });
+```
+
 アプリのハンドラは `AuthSession` を引数に取れば、ログインしていないときに 401 を返せます。`AuthSession::session()` から ID token の claims と access token を読めます。
 
 別サイトからの `POST /auth/logout` は Cookie を運ばないので、`id_token_hint` なしで OP の `end_session_endpoint` へ送り返すだけです（確認を出すかは OP が決めます）。また `AuthSession` の後ろの route は CSRF 対策を SameSite=Lax だけに頼るので、状態を変える route では `Sec-Fetch-Site` やカスタムヘッダーなども確かめてください。

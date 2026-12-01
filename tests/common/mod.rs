@@ -12,7 +12,7 @@ use std::{
 
 use axum::{
     Form, Json, Router,
-    extract::{Query, State},
+    extract::{FromRef, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -490,10 +490,14 @@ impl Rp {
         let bff = Bff::discover(config, Arc::new(MemoryStore::new()))
             .await
             .expect("discovery against the fake OP");
+        let state = AppState {
+            bff: bff.clone(),
+            greeting: "hello",
+        };
         let app = Router::new()
             .route("/me", get(me))
             .merge(bff.router())
-            .with_state(bff);
+            .with_state(state);
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self { base, op }
     }
@@ -537,6 +541,20 @@ impl Rp {
     }
 }
 
-async fn me(auth: AuthSession) -> String {
-    format!("hello {}", auth.sub())
+/// An app with state of its own, as real apps have; the BFF reaches its part
+/// through `FromRef`.
+#[derive(Clone)]
+struct AppState {
+    bff: Bff,
+    greeting: &'static str,
+}
+
+impl FromRef<AppState> for Bff {
+    fn from_ref(state: &AppState) -> Self {
+        state.bff.clone()
+    }
+}
+
+async fn me(State(state): State<AppState>, auth: AuthSession) -> String {
+    format!("{} {}", state.greeting, auth.sub())
 }

@@ -26,31 +26,63 @@ pub trait SessionStore: Send + Sync {
     async fn delete_session(&self, id: &SessionId) -> Result<(), StoreError>;
 }
 
-/// In-process store. Sessions are lost on restart and not shared between
-/// instances, so use it for development and tests, or a single instance.
 const SWEEP_MIN: usize = 1024;
 
+/// Things with a deadline the in-memory maps can sweep by.
+trait Expires {
+    fn expires_at(&self) -> UnixMillis;
+}
+
+impl Expires for PendingLogin {
+    fn expires_at(&self) -> UnixMillis {
+        self.expires_at
+    }
+}
+
+impl Expires for Session {
+    fn expires_at(&self) -> UnixMillis {
+        self.expires_at
+    }
+}
+
+/// A map that drops expired entries once it reaches `sweep_at` entries.
+/// Doubling `sweep_at` after each sweep keeps inserts amortized O(1) under a
+/// flood.
+struct Expiring<V> {
+    map: HashMap<String, V>,
+    sweep_at: usize,
+}
+
+impl<V> Default for Expiring<V> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            sweep_at: SWEEP_MIN,
+        }
+    }
+}
+
+impl<V: Expires> Expiring<V> {
+    fn insert(&mut self, key: &str, value: V, now: UnixMillis) {
+        if self.map.len() >= self.sweep_at {
+            self.map.retain(|_, v| !v.expires_at().has_passed(now));
+            self.sweep_at = (self.map.len() * 2).max(SWEEP_MIN);
+        }
+        self.map.insert(key.to_owned(), value);
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    logins: Expiring<PendingLogin>,
+    sessions: Expiring<Session>,
+}
+
+/// In-process store. Sessions are lost on restart and not shared between
+/// instances, so use it for development and tests, or a single instance.
 #[derive(Default)]
 pub struct MemoryStore {
     inner: Mutex<Inner>,
-}
-
-struct Inner {
-    logins: HashMap<String, PendingLogin>,
-    /// Sweep expired logins once the map reaches this size. Doubling it after
-    /// each sweep keeps `put_login` amortized O(1) under a flood.
-    login_sweep_at: usize,
-    sessions: HashMap<String, Session>,
-}
-
-impl Default for Inner {
-    fn default() -> Self {
-        Self {
-            logins: HashMap::new(),
-            login_sweep_at: SWEEP_MIN,
-            sessions: HashMap::new(),
-        }
-    }
 }
 
 impl MemoryStore {
@@ -68,34 +100,29 @@ impl MemoryStore {
 #[async_trait]
 impl SessionStore for MemoryStore {
     async fn put_login(&self, state: &LoginState, login: PendingLogin) -> Result<(), StoreError> {
-        let now = UnixMillis::now();
-        let mut inner = self.lock();
-        if inner.logins.len() >= inner.login_sweep_at {
-            inner.logins.retain(|_, l| !l.expires_at.has_passed(now));
-            inner.login_sweep_at = (inner.logins.len() * 2).max(SWEEP_MIN);
-        }
-        inner.logins.insert(state.as_str().to_owned(), login);
+        self.lock()
+            .logins
+            .insert(state.as_str(), login, UnixMillis::now());
         Ok(())
     }
 
     async fn take_login(&self, state: &LoginState) -> Result<Option<PendingLogin>, StoreError> {
-        Ok(self.lock().logins.remove(state.as_str()))
+        Ok(self.lock().logins.map.remove(state.as_str()))
     }
 
     async fn put_session(&self, id: &SessionId, session: Session) -> Result<(), StoreError> {
-        let now = UnixMillis::now();
-        let mut inner = self.lock();
-        inner.sessions.retain(|_, s| !s.expires_at.has_passed(now));
-        inner.sessions.insert(id.as_str().to_owned(), session);
+        self.lock()
+            .sessions
+            .insert(id.as_str(), session, UnixMillis::now());
         Ok(())
     }
 
     async fn get_session(&self, id: &SessionId) -> Result<Option<Session>, StoreError> {
-        Ok(self.lock().sessions.get(id.as_str()).cloned())
+        Ok(self.lock().sessions.map.get(id.as_str()).cloned())
     }
 
     async fn delete_session(&self, id: &SessionId) -> Result<(), StoreError> {
-        self.lock().sessions.remove(id.as_str());
+        self.lock().sessions.map.remove(id.as_str());
         Ok(())
     }
 }
@@ -132,7 +159,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert_eq!(store.lock().logins.len(), 10);
+        assert_eq!(store.lock().logins.map.len(), 10);
     }
 
     #[tokio::test]
@@ -148,7 +175,7 @@ mod tests {
             .put_login(&LoginState::generate(), login())
             .await
             .unwrap();
-        assert_eq!(store.lock().logins.len(), 1);
+        assert_eq!(store.lock().logins.map.len(), 1);
     }
 
     #[tokio::test]
@@ -171,7 +198,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert_eq!(store.lock().logins.len(), SWEEP_MIN + 1 + SWEEP_MIN / 2);
+        assert_eq!(store.lock().logins.map.len(), SWEEP_MIN + 1 + SWEEP_MIN / 2);
     }
 
     #[tokio::test]

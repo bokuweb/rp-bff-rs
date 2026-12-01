@@ -1,0 +1,208 @@
+//! Data the BFF keeps per login attempt and per session.
+
+use std::{
+    fmt,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+
+/// Milliseconds since the Unix epoch. Expiry is compared against this by the
+/// core, never delegated to the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct UnixMillis(pub u64);
+
+impl UnixMillis {
+    pub fn now() -> Self {
+        let since_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        Self(since_epoch.as_millis() as u64)
+    }
+
+    pub fn after(self, ttl: Duration) -> Self {
+        Self(self.0.saturating_add(ttl.as_millis() as u64))
+    }
+
+    /// True once `now` has reached this instant.
+    pub fn has_passed(self, now: UnixMillis) -> bool {
+        now >= self
+    }
+}
+
+const TOKEN_LEN: usize = 43; // 32 bytes, base64url without padding
+
+fn random_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn is_token(s: &str) -> bool {
+    s.len() == TOKEN_LEN
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+macro_rules! token_type {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        pub struct $name(String);
+
+        impl $name {
+            pub fn generate() -> Self {
+                Self(random_token())
+            }
+
+            /// Accepts only the shape `generate` produces, so junk from a
+            /// cookie or query string never reaches the store.
+            pub fn parse(s: &str) -> Option<Self> {
+                is_token(s).then(|| Self(s.to_owned()))
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(concat!(stringify!($name), "(..)"))
+            }
+        }
+    };
+}
+
+token_type!(
+    /// Key of a [`Session`]; the value of the session cookie.
+    SessionId
+);
+token_type!(
+    /// The OAuth `state`; key of a [`PendingLogin`] and value of the login cookie.
+    LoginState
+);
+
+/// Where to send the browser after login. Always a path on this site.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub struct ReturnTo(String);
+
+impl ReturnTo {
+    pub fn root() -> Self {
+        Self("/".to_owned())
+    }
+
+    /// Anything that is not a plain absolute path becomes `/`. Rejected:
+    /// no leading `/`, a leading `//` or `/\` (both read as a different
+    /// host), and control characters.
+    pub fn parse(s: &str) -> Self {
+        let ok = s.starts_with('/')
+            && !s.starts_with("//")
+            && !s.starts_with("/\\")
+            && !s.chars().any(char::is_control);
+        if ok { Self(s.to_owned()) } else { Self::root() }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for ReturnTo {
+    fn from(s: String) -> Self {
+        Self::parse(&s)
+    }
+}
+
+impl From<ReturnTo> for String {
+    fn from(r: ReturnTo) -> Self {
+        r.0
+    }
+}
+
+/// A login that has been started and not yet completed. Single use.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PendingLogin {
+    pub nonce: String,
+    pub pkce_verifier: String,
+    pub return_to: ReturnTo,
+    pub expires_at: UnixMillis,
+}
+
+impl fmt::Debug for PendingLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingLogin")
+            .field("return_to", &self.return_to)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An authenticated user. Tokens live here, never in the browser.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Session {
+    pub sub: String,
+    /// The verified ID token claims.
+    pub claims: serde_json::Value,
+    /// The raw ID token, kept as `id_token_hint` for logout.
+    pub id_token: String,
+    pub access_token: String,
+    pub access_token_expires_at: Option<UnixMillis>,
+    pub expires_at: UnixMillis,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("sub", &self.sub)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn return_to_accepts_only_local_paths() {
+        for ok in ["/", "/x", "/a/b?c=d#e", "/%2F"] {
+            assert_eq!(ReturnTo::parse(ok).as_str(), ok);
+        }
+        for bad in [
+            "",
+            "x",
+            "//evil.example",
+            "/\\evil.example",
+            "https://evil.example",
+            "javascript:alert(1)",
+            "/a\r\nSet-Cookie: x=y",
+        ] {
+            assert_eq!(ReturnTo::parse(bad).as_str(), "/", "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn return_to_is_revalidated_when_read_from_a_store() {
+        let r: ReturnTo = serde_json::from_str("\"//evil.example\"").unwrap();
+        assert_eq!(r.as_str(), "/");
+    }
+
+    #[test]
+    fn tokens_round_trip_and_reject_junk() {
+        let id = SessionId::generate();
+        assert_eq!(SessionId::parse(id.as_str()), Some(id));
+        assert_eq!(SessionId::parse("garbage"), None);
+        assert_eq!(SessionId::parse(&"a b".repeat(15)), None);
+    }
+
+    #[test]
+    fn expiry_is_inclusive_of_the_deadline() {
+        let t = UnixMillis(1000);
+        assert!(!t.has_passed(UnixMillis(999)));
+        assert!(t.has_passed(UnixMillis(1000)));
+    }
+}

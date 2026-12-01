@@ -2,13 +2,15 @@
 
 mod axum;
 mod config;
+mod session;
 mod store;
 
 use std::sync::Arc;
 
 pub use axum::AuthSession;
 pub use config::{ClientAuth, Config, ConfigError};
-pub use store::{MemoryStore, SessionStore};
+pub use session::{LoginState, PendingLogin, ReturnTo, Session, SessionId, UnixMillis};
+pub use store::{MemoryStore, SessionStore, StoreError};
 
 #[derive(Clone)]
 pub struct Bff;

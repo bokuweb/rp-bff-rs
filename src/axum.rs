@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use axum::{
     Json, Router,
-    extract::{FromRef, FromRequestParts, Query, State},
+    extract::{FromRef, FromRequestParts, Query, State, rejection::QueryRejection},
     http::{HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -72,10 +72,10 @@ pub enum AuthRejection {
 
 impl IntoResponse for AuthRejection {
     fn into_response(self) -> Response {
-        match self {
+        no_store(match self {
             Self::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated").into_response(),
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        }
+        })
     }
 }
 
@@ -133,8 +133,16 @@ struct LoginQuery {
     return_to: Option<String>,
 }
 
-async fn login(State(bff): State<Bff>, jar: CookieJar, Query(q): Query<LoginQuery>) -> Response {
-    let return_to = ReturnTo::parse(q.return_to.as_deref().unwrap_or("/"));
+async fn login(
+    State(bff): State<Bff>,
+    jar: CookieJar,
+    query: Result<Query<LoginQuery>, QueryRejection>,
+) -> Response {
+    // A query that does not parse (a repeated `return_to`, say) is the same as none.
+    let return_to = query
+        .ok()
+        .and_then(|Query(q)| q.return_to)
+        .map_or_else(ReturnTo::root, |r| ReturnTo::parse(&r));
     match bff.start_login(return_to).await {
         Ok((url, state)) => no_store(
             (
@@ -153,8 +161,13 @@ async fn login(State(bff): State<Bff>, jar: CookieJar, Query(q): Query<LoginQuer
 async fn callback(
     State(bff): State<Bff>,
     jar: CookieJar,
-    Query(query): Query<CallbackQuery>,
+    query: Result<Query<CallbackQuery>, QueryRejection>,
 ) -> Response {
+    // Same generic 400 as every other callback failure, not axum's message.
+    let Ok(Query(query)) = query else {
+        warn!("login callback rejected: the query string did not parse");
+        return no_store((StatusCode::BAD_REQUEST, "login failed").into_response());
+    };
     let login_cookie_name = query.state.as_deref().and_then(login_cookie_name);
     let login_cookie = login_cookie_name
         .as_deref()

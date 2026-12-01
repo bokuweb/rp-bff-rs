@@ -404,3 +404,37 @@ async fn auth_session_extractor_guards_app_routes() {
     b.set_cookie(&rp.base, SESSION_COOKIE, "garbage");
     assert_eq!(b.get(&rp.url("/me")).await.status, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn malformed_callback_query_gets_the_uniform_400() {
+    let rp = Rp::start(Opts::default()).await;
+    let mut b = Browser::new();
+    let (_, callback_url) = rp.begin(&mut b, None).await;
+
+    let resp = b.get(&format!("{callback_url}&state=x")).await;
+    assert_generic_400(&resp);
+    assert_eq!(resp.body, "login failed");
+    assert_eq!(resp.headers["cache-control"], "no-store");
+    assert!(rp.op.token_requests().is_empty());
+}
+
+#[tokio::test]
+async fn malformed_login_query_falls_back_to_root() {
+    let rp = Rp::start(Opts::default()).await;
+    let mut b = Browser::new();
+    let login = b
+        .get(&rp.url("/auth/login?return_to=/a&return_to=/b"))
+        .await;
+    assert_eq!(login.status, StatusCode::SEE_OTHER, "body: {}", login.body);
+    let callback_url = b.get(&login.location()).await.location();
+    assert_eq!(b.get(&callback_url).await.location(), "/");
+}
+
+#[tokio::test]
+async fn unauthenticated_responses_are_not_cached() {
+    let rp = Rp::start(Opts::default()).await;
+    let mut b = Browser::new();
+    let resp = b.get(&rp.url("/auth/session")).await;
+    assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(resp.headers["cache-control"], "no-store");
+}

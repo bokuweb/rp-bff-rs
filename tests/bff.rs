@@ -147,27 +147,28 @@ async fn callback_without_login_cookie_is_rejected() {
 // 4
 #[tokio::test]
 async fn state_in_query_must_match_login_cookie() {
+    // Login CSRF: the attacker finishes the authorize step in their own
+    // browser and hands the callback URL (a valid code and a valid pending
+    // state) to the victim, whose browser holds a different login cookie.
     let rp = Rp::start(Opts::default()).await;
-    let mut b = Browser::new();
-    let (_, callback_url) = rp.begin(&mut b, None).await;
+    let mut victim = Browser::new();
+    rp.begin(&mut victim, None).await;
+    let mut attacker = Browser::new();
+    let (_, attacker_callback) = rp.begin(&mut attacker, None).await;
 
-    let mut forged = Url::parse(&callback_url).unwrap();
-    let pairs: Vec<_> = forged
-        .query_pairs()
-        .map(|(k, v)| {
-            let v = if k == "state" {
-                "forged".to_owned()
-            } else {
-                v.into_owned()
-            };
-            (k.into_owned(), v)
-        })
-        .collect();
-    forged.query_pairs_mut().clear().extend_pairs(pairs);
-
-    let resp = b.get(forged.as_str()).await;
+    let resp = victim.get(&attacker_callback).await;
     assert_generic_400(&resp);
+    assert_eq!(
+        session_status(&rp, &mut victim).await,
+        StatusCode::UNAUTHORIZED
+    );
     assert!(rp.op.token_requests().is_empty());
+
+    // The refusal did not consume the attacker's pending login.
+    assert_eq!(
+        attacker.get(&attacker_callback).await.status,
+        StatusCode::SEE_OTHER
+    );
 }
 
 // 5
@@ -242,6 +243,15 @@ async fn error_from_the_op_is_rejected() {
     let mut b = Browser::new();
     assert_generic_400(&rp.login(&mut b, None).await);
     assert!(rp.op.token_requests().is_empty());
+
+    // An error wins even when the OP also sends a code that would work.
+    rp.op.set(|b| b.code_with_error = true);
+    let mut b = Browser::new();
+    assert_generic_400(&rp.login(&mut b, None).await);
+    assert!(
+        rp.op.token_requests().is_empty(),
+        "the code must not be exchanged"
+    );
 }
 
 // 9

@@ -68,6 +68,8 @@ pub struct Behavior {
     pub iss_param: IssParam,
     /// Answer the authorize request with this `error` instead of a code.
     pub error: Option<String>,
+    /// With `error`, also send a valid code (a misbehaving OP).
+    pub code_with_error: bool,
     /// Put this nonce in the ID token instead of the one the RP sent.
     pub nonce_override: Option<String>,
     /// Index into the key list that signs ID tokens.
@@ -124,6 +126,7 @@ impl FakeOp {
             behavior: Mutex::new(Behavior {
                 iss_param: IssParam::Correct,
                 error: None,
+                code_with_error: false,
                 nonce_override: None,
                 signing_key: 0,
                 jwks_keys: vec![0],
@@ -211,7 +214,8 @@ async fn authorize(
         let mut pairs = target.query_pairs_mut();
         if let Some(error) = &behavior.error {
             pairs.append_pair("error", error);
-        } else {
+        }
+        if behavior.error.is_none() || behavior.code_with_error {
             let code = format!("code-{}", op.next_code.fetch_add(1, Ordering::SeqCst));
             op.codes.lock().unwrap().insert(
                 code.clone(),

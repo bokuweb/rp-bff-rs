@@ -91,15 +91,18 @@ token_type!(
 pub struct ReturnTo(String);
 
 impl ReturnTo {
+    const MAX_LEN: usize = 2048;
+
     pub fn root() -> Self {
         Self("/".to_owned())
     }
 
     /// Anything that is not a plain absolute path becomes `/`. Rejected:
     /// no leading `/`, a leading `//` or `/\` (both read as a different
-    /// host), and control characters.
+    /// host), control characters, and more than `MAX_LEN` bytes.
     pub fn parse(s: &str) -> Self {
-        let ok = s.starts_with('/')
+        let ok = s.len() <= Self::MAX_LEN
+            && s.starts_with('/')
             && !s.starts_with("//")
             && !s.starts_with("/\\")
             && !s.chars().any(char::is_control);
@@ -183,6 +186,14 @@ mod tests {
         ] {
             assert_eq!(ReturnTo::parse(bad).as_str(), "/", "{bad:?}");
         }
+    }
+
+    #[test]
+    fn return_to_is_capped_at_2048_bytes() {
+        let at_cap = format!("/{}", "a".repeat(2047));
+        assert_eq!(ReturnTo::parse(&at_cap).as_str(), at_cap);
+        let over = format!("/{}", "a".repeat(2048));
+        assert_eq!(ReturnTo::parse(&over).as_str(), "/");
     }
 
     #[test]

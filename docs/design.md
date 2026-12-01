@@ -30,7 +30,7 @@ AuthSession           … アプリのハンドラが使う extractor。セッ�
 | `PendingLogin` | `nonce`、`pkce_verifier`、`return_to`、`expires_at` | store に `state` をキーにして置く。既定 10 分。callback で取り出すと同時に消す（1 回限り） |
 | `Session` | `sub`、ID token の claims、ID token の生の文字列（ログアウトの `id_token_hint` 用）、access token とその期限、`expires_at` | store に `SessionId` をキーにして置く。既定 8 時間 |
 | `SessionId` | 32 バイトの乱数を base64url にしたもの | Cookie `__Host-bff-session` |
-| login Cookie | `state` | Cookie `__Host-bff-login`。ログインを始めたブラウザと callback を結び付ける（login CSRF 対策） |
+| login Cookie | `state` の全体 | Cookie `__Host-bff-login-<state の先頭 8 文字>`。ログインごとに 1 つ作り、`Max-Age` は `login_ttl`（途中で放置されたものは期限で消える）。ログインを始めたブラウザと callback を結び付ける（login CSRF 対策）。1 つのブラウザで複数のログインを同時に進めても、互いを上書きしない |
 | `ReturnTo` | ログイン後に戻るパス。`/` で始まり、`//` や `/\` で始まらないものだけ | `PendingLogin` の中 |
 
 期限は store の TTL に頼らず、コアが `expires_at` で確かめます。DynamoDB の TTL の削除は遅れるためで、store の TTL は掃除のためだけに使います。
@@ -39,15 +39,15 @@ Cookie はどちらも `Path=/; Secure; HttpOnly; SameSite=Lax` です。
 
 ### 流れ
 
-1. `GET /auth/login?return_to=/x`：`state`、`nonce`、PKCE を作り、`PendingLogin` を store に置き、login Cookie を付けて OP の authorize へ 303 で送る
+1. `GET /auth/login?return_to=/x`：`state`、`nonce`、PKCE を作り、`PendingLogin` を store に置き、そのログインの login Cookie を付けて OP の authorize へ 303 で送る
 2. `GET <callback>?code&state&iss`：
-   1. login Cookie の値と `state` を定数時間で比べる。無い・違うなら 400
+   1. query の `state` の先頭 8 文字から login Cookie を選び、その値と `state` を定数時間で比べる。無い・違うなら 400
    2. `PendingLogin` を store から取り出して消す。無い・期限切れなら 400（使い回しの拒否）
    3. `error` が来ていたら 400
    4. `iss` があれば issuer と完全一致を求める。無い場合、discovery が `authorization_response_iss_parameter_supported: true` を出していれば 400
    5. code を `code_verifier` 付きで token endpoint に交換する（client の認証は `client_secret_basic` か `client_secret_post`）
    6. ID token の署名（RS256）、`iss`、`aud`、`exp`、`nonce` を確かめる。署名の鍵が JWKS に無いときは、JWKS を 1 回だけ取り直して確かめ直す（OP の鍵の更新に追従するため）
-   7. 新しい `SessionId` でセッションを作る（セッション固定の対策）。前のセッションの Cookie があれば、そのセッションは消す。login Cookie を消し、`return_to` へ 303
+   7. 新しい `SessionId` でセッションを作る（セッション固定の対策）。前のセッションの Cookie があれば、そのセッションは消す。そのログインの login Cookie だけを消し（ほかのログインの Cookie は残す）、`return_to` へ 303
 3. `POST /auth/logout`：セッションを消して Cookie を消す。discovery に `end_session_endpoint` があれば、`id_token_hint`、`client_id`、`post_logout_redirect_uri` を付けてそこへ 303（RP-Initiated Logout 1.0）。無ければ `post_logout_redirect_uri` か `/` へ 303。GET にしないのは、`<img>` などで勝手にログアウトさせないため
 4. `GET /auth/session`：`{"sub": …, "claims": {…}}` を返す。無ければ 401。`Cache-Control: no-store`
 

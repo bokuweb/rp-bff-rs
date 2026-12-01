@@ -4,6 +4,7 @@ axum のアプリを OIDC の RP（Relying Party）にする crate です。BFF�
 
 - ブラウザが持つのは `__Host-bff-session` の Cookie に入ったセッション ID だけで、token はサーバー側の store に置きます
 - ログインは authorization code フローだけで、`nonce` と PKCE（S256）を必ず付けます
+- ログインごとに login Cookie（`__Host-bff-login-<state の先頭 8 文字>`）を作るので、同じブラウザで複数のログインを同時に進められます
 - callback では、state と login Cookie の一致、1 回限りの使用、RFC 9207 の `iss`、ID token の署名（RS256）、`iss`、`aud`、`exp`、`nonce` を確かめます
 - OP が鍵を更新したときは、JWKS を 1 回だけ取り直して確かめ直します
 

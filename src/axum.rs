@@ -1,5 +1,7 @@
 //! The axum layer: routes, cookies and redirects. Decisions live in `flow`.
 
+use std::time::Duration;
+
 use axum::{
     Json, Router,
     extract::{FromRef, FromRequestParts, Query, State},
@@ -19,7 +21,19 @@ use crate::{
 };
 
 const SESSION_COOKIE: &str = "__Host-bff-session";
-const LOGIN_COOKIE: &str = "__Host-bff-login";
+const LOGIN_COOKIE_PREFIX: &str = "__Host-bff-login-";
+const LOGIN_COOKIE_ID_LEN: usize = 8;
+
+/// One cookie per login, so a second login in the same browser does not
+/// overwrite the first. `state` is only the cookie name's suffix; the cookie
+/// holds the whole value. Returns `None` for anything that is not a state-like
+/// string, so junk in the query never becomes a cookie name.
+fn login_cookie_name(state: &str) -> Option<String> {
+    let id = state.get(..LOGIN_COOKIE_ID_LEN)?;
+    id.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        .then(|| format!("{LOGIN_COOKIE_PREFIX}{id}"))
+}
 
 impl Bff {
     /// `GET /auth/login`, `GET <redirect_uri path>`, `POST /auth/logout` and
@@ -89,13 +103,22 @@ where
     }
 }
 
-fn cookie(name: &'static str, value: impl Into<String>) -> Cookie<'static> {
-    Cookie::build((name, value.into()))
+fn cookie(name: impl Into<String>, value: impl Into<String>) -> Cookie<'static> {
+    Cookie::build((name.into(), value.into()))
         .path("/")
         .secure(true)
         .http_only(true)
         .same_site(SameSite::Lax)
         .build()
+}
+
+fn login_cookie(state: &str, ttl: Duration) -> Cookie<'static> {
+    let name = login_cookie_name(state).expect("a generated state is token-shaped");
+    let mut cookie = cookie(name, state);
+    cookie.set_max_age(time::Duration::seconds(
+        i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX),
+    ));
+    cookie
 }
 
 fn no_store(mut response: Response) -> Response {
@@ -115,7 +138,7 @@ async fn login(State(bff): State<Bff>, jar: CookieJar, Query(q): Query<LoginQuer
     match bff.start_login(return_to).await {
         Ok((url, state)) => no_store(
             (
-                jar.add(cookie(LOGIN_COOKIE, state.as_str())),
+                jar.add(login_cookie(state.as_str(), bff.login_ttl())),
                 Redirect::to(url.as_str()),
             )
                 .into_response(),
@@ -132,7 +155,11 @@ async fn callback(
     jar: CookieJar,
     Query(query): Query<CallbackQuery>,
 ) -> Response {
-    let login_cookie = jar.get(LOGIN_COOKIE).map(|c| c.value().to_owned());
+    let login_cookie_name = query.state.as_deref().and_then(login_cookie_name);
+    let login_cookie = login_cookie_name
+        .as_deref()
+        .and_then(|name| jar.get(name))
+        .map(|c| c.value().to_owned());
     let previous = jar
         .get(SESSION_COOKIE)
         .and_then(|c| SessionId::parse(c.value()));
@@ -140,14 +167,15 @@ async fn callback(
         .finish_login(login_cookie.as_deref(), &query, previous.as_ref())
         .await
     {
-        Ok((id, return_to)) => no_store(
-            (
-                jar.add(cookie(SESSION_COOKIE, id.as_str()))
-                    .remove(cookie(LOGIN_COOKIE, "")),
-                Redirect::to(return_to.as_str()),
-            )
-                .into_response(),
-        ),
+        Ok((id, return_to)) => {
+            let jar = jar.add(cookie(SESSION_COOKIE, id.as_str()));
+            // Only this login's cookie goes; other logins in flight keep theirs.
+            let jar = match login_cookie_name {
+                Some(name) => jar.remove(cookie(name, "")),
+                None => jar,
+            };
+            no_store((jar, Redirect::to(return_to.as_str())).into_response())
+        }
         Err(CallbackError::Rejected(reason)) => {
             warn!(%reason, "login callback rejected");
             no_store((StatusCode::BAD_REQUEST, "login failed").into_response())

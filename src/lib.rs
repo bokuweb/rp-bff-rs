@@ -157,6 +157,10 @@ impl Bff {
         Ok((id, login.return_to))
     }
 
+    pub(crate) fn login_ttl(&self) -> std::time::Duration {
+        self.inner.config.login_ttl
+    }
+
     /// The session behind `id`, if it exists and has not expired.
     pub(crate) async fn session(&self, id: &SessionId) -> Result<Option<Session>, StoreError> {
         let stored = self.inner.store.get_session(id).await?;

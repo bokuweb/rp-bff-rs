@@ -7,7 +7,7 @@ use common::*;
 use rp_bff::ClientAuth;
 use url::Url;
 
-const LOGIN_COOKIE: &str = "__Host-bff-login";
+const LOGIN_COOKIE_PREFIX: &str = "__Host-bff-login-";
 const SESSION_COOKIE: &str = "__Host-bff-session";
 
 fn query(url: &str) -> std::collections::HashMap<String, String> {
@@ -16,6 +16,10 @@ fn query(url: &str) -> std::collections::HashMap<String, String> {
         .query_pairs()
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect()
+}
+
+fn login_cookie_name(state: &str) -> String {
+    format!("{LOGIN_COOKIE_PREFIX}{}", &state[..8])
 }
 
 fn assert_cookie_attrs(line: &str) {
@@ -39,7 +43,6 @@ async fn session_status(rp: &Rp, b: &mut Browser) -> StatusCode {
     b.get(&rp.url("/auth/session")).await.status
 }
 
-// 1
 #[tokio::test]
 async fn happy_path() {
     let rp = Rp::start(Opts::default()).await;
@@ -59,8 +62,10 @@ async fn happy_path() {
     assert_eq!(q["code_challenge_method"], "S256");
     assert!(!q["code_challenge"].is_empty());
 
-    let login_cookie = login.set_cookie(LOGIN_COOKIE).expect("login cookie");
-    assert!(login_cookie.starts_with(&format!("{LOGIN_COOKIE}={}", q["state"])));
+    let login_cookie_name = login_cookie_name(&q["state"]);
+    let login_cookie = login.set_cookie(&login_cookie_name).expect("login cookie");
+    assert!(login_cookie.starts_with(&format!("{login_cookie_name}={}", q["state"])));
+    assert!(login_cookie.contains("Max-Age=600"), "{login_cookie}");
     assert_cookie_attrs(&login_cookie);
 
     let callback_url = b.get(&authorize_url).await.location();
@@ -72,7 +77,7 @@ async fn happy_path() {
     assert_cookie_attrs(&session_cookie);
     assert!(
         callback
-            .set_cookie(LOGIN_COOKIE)
+            .set_cookie(&login_cookie_name)
             .unwrap()
             .contains("Max-Age=0"),
         "login cookie is cleared"
@@ -104,7 +109,6 @@ async fn happy_path() {
     assert_eq!(tokens[0].form["grant_type"], "authorization_code");
 }
 
-// 2
 #[tokio::test]
 async fn client_secret_post_sends_credentials_in_the_body() {
     let rp = Rp::start(Opts {
@@ -124,7 +128,6 @@ async fn client_secret_post_sends_credentials_in_the_body() {
     assert_eq!(session_status(&rp, &mut b).await, StatusCode::OK);
 }
 
-// 3
 #[tokio::test]
 async fn callback_without_login_cookie_is_rejected() {
     let rp = Rp::start(Opts::default()).await;
@@ -144,7 +147,6 @@ async fn callback_without_login_cookie_is_rejected() {
     );
 }
 
-// 4
 #[tokio::test]
 async fn state_in_query_must_match_login_cookie() {
     // Login CSRF: the attacker finishes the authorize step in their own
@@ -152,12 +154,19 @@ async fn state_in_query_must_match_login_cookie() {
     // state) to the victim, whose browser holds a different login cookie.
     let rp = Rp::start(Opts::default()).await;
     let mut victim = Browser::new();
-    rp.begin(&mut victim, None).await;
+    let (victim_login, _) = rp.begin(&mut victim, None).await;
     let mut attacker = Browser::new();
-    let (_, attacker_callback) = rp.begin(&mut attacker, None).await;
+    let (attacker_login, attacker_callback) = rp.begin(&mut attacker, None).await;
 
     let resp = victim.get(&attacker_callback).await;
     assert_generic_400(&resp);
+
+    // A cookie under the attacker's login's name but holding another value
+    // is refused too.
+    let victim_state = query(&victim_login.location())["state"].clone();
+    let attacker_state = query(&attacker_login.location())["state"].clone();
+    victim.set_cookie(&rp.base, &login_cookie_name(&attacker_state), &victim_state);
+    assert_generic_400(&victim.get(&attacker_callback).await);
     assert_eq!(
         session_status(&rp, &mut victim).await,
         StatusCode::UNAUTHORIZED
@@ -171,7 +180,37 @@ async fn state_in_query_must_match_login_cookie() {
     );
 }
 
-// 5
+#[tokio::test]
+async fn two_logins_in_one_browser_both_complete() {
+    let rp = Rp::start(Opts::default()).await;
+    let mut b = Browser::new();
+    let (_, first) = rp.begin(&mut b, Some("/one")).await;
+    let (_, second) = rp.begin(&mut b, Some("/two")).await;
+
+    let resp = b.get(&first).await;
+    assert_eq!(resp.status, StatusCode::SEE_OTHER, "body: {}", resp.body);
+    assert_eq!(resp.location(), "/one");
+    let resp = b.get(&second).await;
+    assert_eq!(resp.status, StatusCode::SEE_OTHER, "body: {}", resp.body);
+    assert_eq!(resp.location(), "/two");
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn finishing_one_login_clears_only_its_own_cookie() {
+    let rp = Rp::start(Opts::default()).await;
+    let mut b = Browser::new();
+    let (first_login, first) = rp.begin(&mut b, None).await;
+    let (second_login, _) = rp.begin(&mut b, None).await;
+    let first_name = login_cookie_name(&query(&first_login.location())["state"]);
+    let second_name = login_cookie_name(&query(&second_login.location())["state"]);
+
+    let resp = b.get(&first).await;
+    assert!(resp.set_cookie(&first_name).unwrap().contains("Max-Age=0"));
+    assert!(resp.set_cookie(&second_name).is_none());
+    assert!(b.cookie(&rp.base, &second_name).is_some());
+}
+
 #[tokio::test]
 async fn replaying_a_callback_is_rejected() {
     let rp = Rp::start(Opts::default()).await;
@@ -189,7 +228,6 @@ async fn replaying_a_callback_is_rejected() {
     );
 }
 
-// 6
 #[tokio::test]
 async fn iss_mismatch_is_rejected() {
     let rp = Rp::start(Opts::default()).await;
@@ -223,7 +261,6 @@ async fn missing_iss_is_accepted_when_the_op_does_not_advertise_support() {
     assert_eq!(rp.login(&mut b, None).await.status, StatusCode::SEE_OTHER);
 }
 
-// 7
 #[tokio::test]
 async fn id_token_with_wrong_nonce_is_rejected() {
     let rp = Rp::start(Opts::default()).await;
@@ -235,7 +272,6 @@ async fn id_token_with_wrong_nonce_is_rejected() {
     assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
 }
 
-// 8
 #[tokio::test]
 async fn error_from_the_op_is_rejected() {
     let rp = Rp::start(Opts::default()).await;
@@ -254,7 +290,6 @@ async fn error_from_the_op_is_rejected() {
     );
 }
 
-// 9
 #[tokio::test]
 async fn return_to_outside_the_site_falls_back_to_root() {
     let rp = Rp::start(Opts::default()).await;
@@ -271,7 +306,6 @@ async fn return_to_outside_the_site_falls_back_to_root() {
     }
 }
 
-// 10
 #[tokio::test]
 async fn logout_ends_the_session_and_redirects_to_the_op() {
     let rp = Rp::start(Opts::default()).await;
@@ -313,7 +347,6 @@ async fn logout_ends_the_session_and_redirects_to_the_op() {
     );
 }
 
-// 11
 #[tokio::test]
 async fn login_survives_key_rotation() {
     let rp = Rp::start(Opts::default()).await;
@@ -328,7 +361,6 @@ async fn login_survives_key_rotation() {
     assert_eq!(rp.op.jwks_hits(), 2, "refetched once");
 }
 
-// 12
 #[tokio::test]
 async fn expired_session_is_rejected() {
     let rp = Rp::start(Opts {
@@ -358,7 +390,6 @@ async fn expired_login_is_rejected() {
     assert!(rp.op.token_requests().is_empty());
 }
 
-// 13
 #[tokio::test]
 async fn auth_session_extractor_guards_app_routes() {
     let rp = Rp::start(Opts::default()).await;

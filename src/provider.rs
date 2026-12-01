@@ -1,0 +1,243 @@
+//! The OP: discovery, authorize URL, code exchange, ID token verification.
+
+use std::{sync::RwLock, time::Duration};
+
+use openidconnect::{
+    AdditionalProviderMetadata, AuthType, AuthenticationFlow, AuthorizationCode,
+    ClaimsVerificationError, ClientId, ClientSecret, CsrfToken, IssuerUrl, JsonWebKeySetUrl, Nonce,
+    OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, ProviderMetadata, RedirectUrl, Scope,
+    SignatureVerificationError, TokenResponse,
+    core::{
+        CoreAuthDisplay, CoreClaimName, CoreClaimType, CoreClient, CoreClientAuthMethod,
+        CoreGrantType, CoreIdToken, CoreIdTokenClaims, CoreJsonWebKey, CoreJsonWebKeySet,
+        CoreJweContentEncryptionAlgorithm, CoreJweKeyManagementAlgorithm, CoreJwsSigningAlgorithm,
+        CoreResponseMode, CoreResponseType, CoreSubjectIdentifierType,
+    },
+    reqwest,
+};
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::{
+    config::{ClientAuth, Config},
+    session::{LoginState, UnixMillis},
+};
+
+/// Metadata that standard OIDC discovery defines but `openidconnect` does not
+/// model: RFC 9207 and RP-Initiated Logout.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct OpExtras {
+    #[serde(default)]
+    authorization_response_iss_parameter_supported: bool,
+    end_session_endpoint: Option<Url>,
+}
+
+impl AdditionalProviderMetadata for OpExtras {}
+
+type OpMetadata = ProviderMetadata<
+    OpExtras,
+    CoreAuthDisplay,
+    CoreClientAuthMethod,
+    CoreClaimName,
+    CoreClaimType,
+    CoreGrantType,
+    CoreJweContentEncryptionAlgorithm,
+    CoreJweKeyManagementAlgorithm,
+    CoreJsonWebKey,
+    CoreResponseMode,
+    CoreResponseType,
+    CoreSubjectIdentifierType,
+>;
+
+type OpClient = CoreClient<
+    openidconnect::EndpointSet,
+    openidconnect::EndpointNotSet,
+    openidconnect::EndpointNotSet,
+    openidconnect::EndpointNotSet,
+    openidconnect::EndpointMaybeSet,
+    openidconnect::EndpointMaybeSet,
+>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProviderError {
+    #[error("building the HTTP client: {0}")]
+    Http(#[source] reqwest::Error),
+    #[error("discovery: {0}")]
+    Discovery(String),
+    #[error("the OP advertises no token endpoint")]
+    NoTokenEndpoint,
+    #[error("token request: {0}")]
+    Token(String),
+    #[error("the token response has no ID token")]
+    NoIdToken,
+    #[error("ID token: {0}")]
+    IdToken(#[source] ClaimsVerificationError),
+    #[error("fetching the JWKS: {0}")]
+    Jwks(String),
+}
+
+pub(crate) struct Provider {
+    client: OpClient,
+    http: reqwest::Client,
+    issuer: IssuerUrl,
+    client_id: ClientId,
+    jwks_url: JsonWebKeySetUrl,
+    jwks: RwLock<CoreJsonWebKeySet>,
+    scopes: Vec<Scope>,
+    end_session_endpoint: Option<Url>,
+    iss_param_supported: bool,
+}
+
+pub(crate) struct Authorization {
+    pub url: Url,
+    pub nonce: String,
+    pub pkce_verifier: String,
+}
+
+pub(crate) struct Tokens {
+    pub id_token: CoreIdToken,
+    pub access_token: String,
+    pub access_token_expires_at: Option<UnixMillis>,
+}
+
+impl Provider {
+    pub async fn discover(config: &Config) -> Result<Self, ProviderError> {
+        let http = reqwest::ClientBuilder::new()
+            // Following redirects would let the OP's endpoints bounce us anywhere.
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(ProviderError::Http)?;
+
+        let issuer = IssuerUrl::new(config.issuer.clone())
+            .map_err(|e| ProviderError::Discovery(e.to_string()))?;
+        let metadata = OpMetadata::discover_async(issuer.clone(), &http)
+            .await
+            .map_err(|e| ProviderError::Discovery(e.to_string()))?;
+
+        let extras = metadata.additional_metadata().clone();
+        let jwks_url = metadata.jwks_uri().clone();
+        let jwks = metadata.jwks().clone();
+
+        let client_id = ClientId::new(config.client_id.clone());
+        let auth_type = match config.client_auth {
+            ClientAuth::Basic => AuthType::BasicAuth,
+            ClientAuth::Post => AuthType::RequestBody,
+        };
+        let client = CoreClient::from_provider_metadata(
+            metadata,
+            client_id.clone(),
+            Some(ClientSecret::new(config.client_secret.clone())),
+        )
+        .set_auth_type(auth_type)
+        .set_redirect_uri(RedirectUrl::from_url(config.redirect_uri.clone()));
+        if client.token_uri().is_none() {
+            return Err(ProviderError::NoTokenEndpoint);
+        }
+
+        Ok(Self {
+            client,
+            http,
+            issuer,
+            client_id,
+            jwks_url,
+            jwks: RwLock::new(jwks),
+            scopes: config.scopes.iter().cloned().map(Scope::new).collect(),
+            end_session_endpoint: extras.end_session_endpoint,
+            iss_param_supported: extras.authorization_response_iss_parameter_supported,
+        })
+    }
+
+    pub fn issuer(&self) -> &str {
+        self.issuer.as_str()
+    }
+
+    /// Whether the OP promised to send `iss` on every authorization response.
+    pub fn iss_param_supported(&self) -> bool {
+        self.iss_param_supported
+    }
+
+    pub fn end_session_endpoint(&self) -> Option<&Url> {
+        self.end_session_endpoint.as_ref()
+    }
+
+    pub fn authorize(&self, state: &LoginState) -> Authorization {
+        let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
+        let state = CsrfToken::new(state.as_str().to_owned());
+        let (url, _, nonce) = self
+            .client
+            .authorize_url(
+                AuthenticationFlow::<CoreResponseType>::AuthorizationCode,
+                || state,
+                Nonce::new_random,
+            )
+            .add_scopes(self.scopes.iter().cloned())
+            .set_pkce_challenge(challenge)
+            .url();
+        Authorization {
+            url,
+            nonce: nonce.secret().clone(),
+            pkce_verifier: verifier.secret().clone(),
+        }
+    }
+
+    pub async fn exchange(&self, code: &str, pkce_verifier: &str) -> Result<Tokens, ProviderError> {
+        let response = self
+            .client
+            .exchange_code(AuthorizationCode::new(code.to_owned()))
+            .map_err(|_| ProviderError::NoTokenEndpoint)?
+            .set_pkce_verifier(PkceCodeVerifier::new(pkce_verifier.to_owned()))
+            .request_async(&self.http)
+            .await
+            .map_err(|e| ProviderError::Token(e.to_string()))?;
+        let id_token = response.id_token().ok_or(ProviderError::NoIdToken)?.clone();
+        Ok(Tokens {
+            id_token,
+            access_token: response.access_token().secret().clone(),
+            access_token_expires_at: response
+                .expires_in()
+                .map(|ttl| UnixMillis::now().after(ttl)),
+        })
+    }
+
+    /// Checks signature, `iss`, `aud`, `exp` and `nonce`. When the signing key
+    /// is not in the cached JWKS the OP may have rotated it, so the JWKS is
+    /// fetched once more and the check repeated.
+    pub async fn verify(
+        &self,
+        id_token: &CoreIdToken,
+        nonce: &str,
+    ) -> Result<CoreIdTokenClaims, ProviderError> {
+        let nonce = Nonce::new(nonce.to_owned());
+        match self.verify_once(id_token, &nonce) {
+            Err(ClaimsVerificationError::SignatureVerification(
+                SignatureVerificationError::NoMatchingKey,
+            )) => {
+                let fresh = CoreJsonWebKeySet::fetch_async(&self.jwks_url, &self.http)
+                    .await
+                    .map_err(|e| ProviderError::Jwks(e.to_string()))?;
+                *self.jwks.write().unwrap_or_else(|e| e.into_inner()) = fresh;
+                self.verify_once(id_token, &nonce)
+            }
+            result => result,
+        }
+        .map_err(ProviderError::IdToken)
+    }
+
+    fn verify_once(
+        &self,
+        id_token: &CoreIdToken,
+        nonce: &Nonce,
+    ) -> Result<CoreIdTokenClaims, ClaimsVerificationError> {
+        let jwks = self.jwks.read().unwrap_or_else(|e| e.into_inner()).clone();
+        // A public-client verifier never accepts HMAC, which would otherwise
+        // be checked against the client secret.
+        let verifier = openidconnect::IdTokenVerifier::new_public_client(
+            self.client_id.clone(),
+            self.issuer.clone(),
+            jwks,
+        )
+        .set_allowed_algs([CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256]);
+        id_token.claims(&verifier, nonce).cloned()
+    }
+}

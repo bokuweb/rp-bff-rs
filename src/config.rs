@@ -35,7 +35,8 @@ pub enum ConfigError {
 /// Settings of the relying party, checked once at construction.
 #[derive(Clone, Debug)]
 pub struct Config {
-    pub(crate) issuer: Url,
+    /// Exactly as configured: the `iss` check is a string comparison.
+    pub(crate) issuer: String,
     pub(crate) client_id: String,
     pub(crate) client_secret: String,
     pub(crate) redirect_uri: Url,
@@ -59,7 +60,7 @@ impl Config {
         if client_secret.is_empty() {
             return Err(ConfigError::Empty("client_secret"));
         }
-        let issuer = parse_url("issuer", issuer)?;
+        parse_url("issuer", issuer)?;
         let redirect_uri = parse_url("redirect_uri", redirect_uri)?;
         if redirect_uri.query().is_some() || redirect_uri.fragment().is_some() {
             return Err(ConfigError::RedirectUriHasQueryOrFragment);
@@ -70,7 +71,7 @@ impl Config {
             ));
         }
         Ok(Self {
-            issuer,
+            issuer: issuer.to_owned(),
             client_id: client_id.to_owned(),
             client_secret: client_secret.to_owned(),
             redirect_uri,

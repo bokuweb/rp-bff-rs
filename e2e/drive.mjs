@@ -76,6 +76,12 @@ if (RP_B) {
   check(res.status === 200 && (await res.json()).sub === 'alice', `the other instance (${RP_B}) sees the same session`);
 }
 
+// The live session under a percent-encoded name, as a sibling subdomain could
+// plant it: the browser sees no __Host- prefix, so the RP must not either.
+const encoded = [...sessionCookies()].map(([k, v]) => `${k.replace('__Host-', '__%48ost-')}=${v}`).join('; ');
+res = await fetch(`${RP}/api/me`, { headers: { cookie: encoded } });
+check(res.status === 401, `the session under an encoded cookie name -> ${res.status}`);
+
 const saved = new Map(jar);
 res = await go(callback);
 check(res.status === 400, `replayed callback -> ${res.status}`);

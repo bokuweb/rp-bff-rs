@@ -413,6 +413,19 @@ async fn auth_session_extractor_guards_app_routes(mode) {
     assert_eq!(b.get(&rp.url("/me")).await.status, StatusCode::UNAUTHORIZED);
 }
 
+async fn an_expired_access_token_is_not_handed_out(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    rp.op.set(|b| b.access_token_ttl = 1);
+    let mut b = Browser::new();
+    rp.login(&mut b, None).await;
+    assert_eq!(b.get(&rp.url("/token")).await.body, "access-token-1");
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(b.get(&rp.url("/token")).await.body, "none");
+    // The login itself still stands; only the token is stale.
+    assert_eq!(b.get(&rp.url("/me")).await.status, StatusCode::OK);
+}
+
 async fn malformed_callback_query_gets_the_uniform_400(mode) {
     let rp = Rp::start(Opts::mode(mode)).await;
     let mut b = Browser::new();

@@ -76,6 +76,8 @@ pub struct Behavior {
     pub jwks_keys: Vec<usize>,
     /// Add a claim this many bytes long to the ID token, to make it big.
     pub id_token_padding: usize,
+    /// `expires_in` of the access token, in seconds.
+    pub access_token_ttl: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -131,6 +133,7 @@ impl FakeOp {
                 signing_key: 0,
                 jwks_keys: vec![0],
                 id_token_padding: 0,
+                access_token_ttl: 3600,
             }),
             authorize_requests: Mutex::default(),
             token_requests: Mutex::default(),
@@ -333,7 +336,7 @@ async fn token(
     Json(json!({
         "access_token": "access-token-1",
         "token_type": "Bearer",
-        "expires_in": 3600,
+        "expires_in": behavior.access_token_ttl,
         "id_token": id_token,
     }))
     .into_response()
@@ -568,6 +571,7 @@ impl Rp {
         };
         let app = Router::new()
             .route("/me", get(me))
+            .route("/token", get(current_access_token))
             .merge(bff.router())
             .with_state(state);
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -633,4 +637,8 @@ impl FromRef<AppState> for Bff {
 
 async fn me(State(state): State<AppState>, auth: AuthSession) -> String {
     format!("{} {}", state.greeting, auth.sub())
+}
+
+async fn current_access_token(auth: AuthSession) -> String {
+    auth.access_token().unwrap_or("none").to_owned()
 }

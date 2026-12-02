@@ -18,7 +18,7 @@ use crate::{
     config::{LOGIN_PATH, LOGOUT_PATH, SESSION_PATH},
     cookie::{CookieChange, Presented, login_cookie_name},
     flow::CallbackQuery,
-    session::{ReturnTo, Session},
+    session::{ReturnTo, Session, UnixMillis},
 };
 
 fn presented(jar: &CookieJar) -> Presented {
@@ -63,6 +63,17 @@ impl AuthSession {
 
     pub fn sub(&self) -> &str {
         &self.session.sub
+    }
+
+    /// The access token, or `None` once it has expired. The session can
+    /// outlive it (there is no refresh); a handler that needs a token then
+    /// sends the browser to `/auth/login` again.
+    pub fn access_token(&self) -> Option<&str> {
+        let s = &self.session;
+        let live = s
+            .access_token_expires_at
+            .is_none_or(|at| !at.has_passed(UnixMillis::now()));
+        live.then_some(s.access_token.as_str())
     }
 }
 

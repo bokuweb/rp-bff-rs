@@ -426,6 +426,15 @@ async fn an_expired_access_token_is_not_handed_out(mode) {
     assert_eq!(b.get(&rp.url("/me")).await.status, StatusCode::OK);
 }
 
+async fn a_huge_expires_in_does_not_expire_the_access_token(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    // 2^61 seconds is 125 * 2^64 milliseconds: truncated to u64, exactly now.
+    rp.op.set(|b| b.access_token_ttl = 1 << 61);
+    let mut b = Browser::new();
+    rp.login(&mut b, None).await;
+    assert_eq!(b.get(&rp.url("/token")).await.body, "access-token-1");
+}
+
 async fn malformed_callback_query_gets_the_uniform_400(mode) {
     let rp = Rp::start(Opts::mode(mode)).await;
     let mut b = Browser::new();

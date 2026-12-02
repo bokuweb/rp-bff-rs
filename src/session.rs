@@ -19,17 +19,23 @@ impl UnixMillis {
         let since_epoch = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
-        Self(since_epoch.as_millis() as u64)
+        Self(saturating_millis(since_epoch))
     }
 
+    /// Saturates at `u64::MAX`, so an absurd lifetime (an OP's `expires_in`,
+    /// say) is far in the future, never wrapped into the past.
     pub fn after(self, ttl: Duration) -> Self {
-        Self(self.0.saturating_add(ttl.as_millis() as u64))
+        Self(self.0.saturating_add(saturating_millis(ttl)))
     }
 
     /// True once `now` has reached this instant.
     pub fn has_passed(self, now: UnixMillis) -> bool {
         now >= self
     }
+}
+
+fn saturating_millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 const TOKEN_BYTES: usize = 32;
@@ -209,6 +215,14 @@ mod tests {
         assert_eq!(SessionId::parse(id.as_str()), Some(id));
         assert_eq!(SessionId::parse("garbage"), None);
         assert_eq!(SessionId::parse(&"a b".repeat(15)), None);
+    }
+
+    #[test]
+    fn a_huge_lifetime_saturates_instead_of_wrapping_into_the_past() {
+        // 2^64 / 1000 + 1 seconds: its milliseconds are past u64::MAX.
+        let ttl = Duration::from_secs(18_446_744_073_709_552);
+        assert_eq!(UnixMillis(1000).after(ttl), UnixMillis(u64::MAX));
+        assert_eq!(UnixMillis(1000).after(Duration::MAX), UnixMillis(u64::MAX));
     }
 
     #[test]

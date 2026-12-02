@@ -1,12 +1,12 @@
 import Provider from 'oidc-provider';
 const port = Number(process.env.OP_PORT ?? 4000);
-const rp = process.env.RP_ORIGIN ?? 'http://localhost:3000';
+const rps = ['http://localhost:3000', 'http://localhost:3001'];
 const provider = new Provider(`http://localhost:${port}`, {
   clients: [{
     client_id: 'bff',
     client_secret: 'bff-secret-for-local-test-only-0123456789',
-    redirect_uris: [`${rp}/auth/callback`],
-    post_logout_redirect_uris: [`${rp}/`],
+    redirect_uris: rps.map((rp) => `${rp}/auth/callback`),
+    post_logout_redirect_uris: rps.map((rp) => `${rp}/`),
     token_endpoint_auth_method: process.env.AUTH_METHOD ?? 'client_secret_basic',
     response_types: ['code'],
     grant_types: ['authorization_code'],

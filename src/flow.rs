@@ -117,7 +117,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::session::ReturnTo;
+    use crate::session::{Deployment, ReturnTo};
 
     const ISS: &str = "https://op.example";
 
@@ -192,6 +192,10 @@ mod tests {
     fn pending_login_expires_at_its_deadline_whatever_the_store_says() {
         let now = UnixMillis(10_000);
         let login = |expires_at| PendingLogin {
+            deployment: Deployment {
+                issuer: ISS.into(),
+                client_id: "client".into(),
+            },
             nonce: "n".into(),
             pkce_verifier: "v".into(),
             return_to: ReturnTo::root(),

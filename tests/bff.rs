@@ -1,10 +1,10 @@
 mod common;
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
 use common::*;
-use rp_bff::{ClientAuth, CookieKeys};
+use rp_bff::{ClientAuth, CookieKeys, MemoryStore, SessionStore};
 use url::Url;
 
 const LOGIN_COOKIE_PREFIX: &str = "__Host-bff-login-";
@@ -532,6 +532,93 @@ async fn unauthenticated_responses_are_not_cached(mode) {
     assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
     assert_eq!(resp.headers["cache-control"], "no-store");
 }
+}
+
+/// Two deployments sharing one store, as `(a, b)`: `b` has another client id
+/// at the same OP.
+async fn two_clients_sharing_a_store() -> (Rp, Rp) {
+    let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+    let a = Rp::start(Opts {
+        store: Some(store.clone()),
+        ..Opts::default()
+    })
+    .await;
+    let b = Rp::start_on(
+        a.op.clone(),
+        Opts {
+            client_id: "another-client",
+            store: Some(store),
+            ..Opts::default()
+        },
+    )
+    .await;
+    (a, b)
+}
+
+#[tokio::test]
+async fn store_mode_a_session_is_not_accepted_by_another_client_sharing_the_store() {
+    let (a, b) = two_clients_sharing_a_store().await;
+    let mut browser = Browser::new();
+    a.login(&mut browser, None).await;
+    let sid = browser.cookie(&a.base, "__Host-bff-session").unwrap();
+
+    // Same host, other port: a real browser sends the same cookie (cookies
+    // are not scoped by port). The harness jar is per host:port, so copy it.
+    browser.set_cookie(&b.base, "__Host-bff-session", &sid);
+    let me = browser.get(&b.url("/me")).await;
+    assert_eq!(me.status, StatusCode::UNAUTHORIZED, "{}", me.body);
+    assert_eq!(b.op.token_requests().len(), 1);
+
+    // Nor does the other client delete it.
+    browser.post(&b.url("/auth/logout")).await;
+    assert_eq!(session_status(&a, &mut browser).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn store_mode_a_session_is_not_accepted_or_deleted_under_another_issuer() {
+    let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+    let opts = Opts {
+        store: Some(store),
+        ..Opts::default()
+    };
+    let a = Rp::start(opts.clone()).await;
+    let b = Rp::start(opts).await;
+    let mut browser = Browser::new();
+    a.login(&mut browser, None).await;
+    let sid = browser.cookie(&a.base, "__Host-bff-session").unwrap();
+
+    browser.set_cookie(&b.base, "__Host-bff-session", &sid);
+    assert_eq!(
+        session_status(&b, &mut browser).await,
+        StatusCode::UNAUTHORIZED
+    );
+    // A login at `b` replaces the session the browser had only if it was b's.
+    assert_eq!(
+        b.login(&mut browser, None).await.status,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(session_status(&a, &mut browser).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn store_mode_a_pending_login_is_not_finished_by_another_client_sharing_the_store() {
+    let (a, b) = two_clients_sharing_a_store().await;
+    let mut browser = Browser::new();
+    let (login, callback) = a.begin(&mut browser, Some("/here")).await;
+    let name = login_cookie_name(&query(&login.location())["state"]);
+    let value = browser.cookie(&a.base, &name).unwrap();
+
+    browser.set_cookie(&b.base, &name, &value);
+    let at_b = callback.replacen(&a.base, &b.base, 1);
+    assert_generic_400(&browser.get(&at_b).await);
+    assert!(
+        a.op.token_requests().is_empty(),
+        "the login must be refused before the code is exchanged"
+    );
+    // The refusal did not consume a's pending login.
+    let done = browser.get(&callback).await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert_eq!(done.location(), "/here");
 }
 
 #[tokio::test]

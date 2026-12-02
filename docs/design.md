@@ -30,11 +30,13 @@ AuthSession           … アプリのハンドラが使う extractor。セッ�
 
 | 型 | 中身 | 置き場所と寿命 |
 |---|---|---|
-| `PendingLogin` | `nonce`、`pkce_verifier`、`return_to`、`expires_at` | store に `state` をキーにして置く。既定 10 分。callback で取り出すと同時に消す（1 回限り） |
-| `Session` | `sub`、ID token の claims、ID token の生の文字列（ログアウトの `id_token_hint` 用）、access token とその期限、`expires_at` | store に `SessionId` をキーにして置く。既定 8 時間 |
+| `PendingLogin` | `deployment`（issuer と client_id）、`nonce`、`pkce_verifier`、`return_to`、`expires_at` | store に `state` をキーにして置く。既定 10 分。callback で取り出すと同時に消す（1 回限り） |
+| `Session` | `deployment`（issuer と client_id）、`sub`、ID token の claims、ID token の生の文字列（ログアウトの `id_token_hint` 用）、access token とその期限、`expires_at` | store に `SessionId` をキーにして置く。既定 8 時間 |
 | `SessionId` | 32 バイトの乱数を base64url にしたもの | Cookie `__Host-bff-session` |
 | login Cookie | `state` の全体 | Cookie `__Host-bff-login-<state の先頭 8 文字>`。ログインごとに 1 つ作り、`Max-Age` は `login_ttl`（途中で放置されたものは期限で消える）。ログインを始めたブラウザと callback を結び付ける（login CSRF 対策）。1 つのブラウザで複数のログインを同時に進めても、互いを上書きしない |
 | `ReturnTo` | ログイン後に戻るパス。`/` で始まり、`//` や `/\` で始まらないものだけ | `PendingLogin` の中 |
+
+1 つの store を、issuer か client_id が違う複数の RP で共有してもかまいません。コアは、`deployment` が自分のものでない `PendingLogin` と `Session` を無いものとして扱い（callback は 400、保護された route は 401）、消しません。取り出してしまった `PendingLogin` は store に戻します。ログアウトや、ログインで前のセッションを置き換えるときも、自分のものでないセッションは消しません。同じホストの別のポートで動く RP には、ブラウザが同じ Cookie を送るので、これが無いと別の client の access token を渡してしまいます。
 
 期限は store の TTL に頼らず、コアが `expires_at` で確かめます。DynamoDB の TTL の削除は遅れるためで、store の TTL は掃除のためだけに使います。
 

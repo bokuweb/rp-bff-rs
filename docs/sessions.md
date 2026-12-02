@@ -34,6 +34,8 @@ session Cookie は最大 4 個（約 15 KB）までで、超えるとログイ�
 | `DynamoStore` | `dynamodb` | AWS で複数台（Lambda、App Runner など） | DynamoDB の TTL（`ttl` 属性）。削除は遅れるが、期限は crate が確かめる |
 | `PostgresStore` | `postgres` | すでに Postgres がある | `delete_expired()` を定期的に呼ぶ |
 
+1 つの store を、issuer か client_id が違う RP で共有できます。セッションとログインには作った RP の issuer と client_id が入っていて、ほかの RP のものは無いものとして扱います。
+
 どの store も、`take_login` を「読んで消す」を不可分に行います（DynamoDB は `DeleteItem` の `ReturnValues=ALL_OLD`、Postgres は `DELETE … RETURNING`）。callback の使い回しを止めているのは、この不可分さです。自分で store を書くときも、ここだけは守ってください。
 
 ほかの DB（Redis など）を使いたいときは、`SessionStore` を実装します。同梱の store と同じ挙動になっているかは、`tests/store_conformance.rs` のテストを、その store に向けて回せば確かめられます。

@@ -9,11 +9,20 @@
 use std::{sync::Arc, time::Duration};
 
 use rp_bff::{
-    LoginState, MemoryStore, PendingLogin, ReturnTo, Session, SessionId, SessionStore, UnixMillis,
+    Deployment, LoginState, MemoryStore, PendingLogin, ReturnTo, Session, SessionId, SessionStore,
+    UnixMillis,
 };
+
+fn deployment() -> Deployment {
+    Deployment {
+        issuer: "https://op.example".into(),
+        client_id: "client".into(),
+    }
+}
 
 fn login(nonce: &str) -> PendingLogin {
     PendingLogin {
+        deployment: deployment(),
         nonce: nonce.into(),
         pkce_verifier: "verifier".into(),
         return_to: ReturnTo::parse("/back"),
@@ -23,6 +32,7 @@ fn login(nonce: &str) -> PendingLogin {
 
 fn session(sub: &str) -> Session {
     Session {
+        deployment: deployment(),
         sub: sub.into(),
         claims: serde_json::json!({"sub": sub, "groups": ["a", "b"]}),
         id_token: "id".into(),

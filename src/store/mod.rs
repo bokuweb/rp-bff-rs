@@ -142,10 +142,18 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::session::ReturnTo;
+    use crate::session::{Deployment, ReturnTo};
+
+    fn deployment() -> Deployment {
+        Deployment {
+            issuer: "https://op.example".into(),
+            client_id: "client".into(),
+        }
+    }
 
     fn login() -> PendingLogin {
         PendingLogin {
+            deployment: deployment(),
             nonce: "n".into(),
             pkce_verifier: "v".into(),
             return_to: ReturnTo::root(),
@@ -225,6 +233,7 @@ mod tests {
         let store = MemoryStore::new();
         let id = SessionId::generate();
         let session = Session {
+            deployment: deployment(),
             sub: "u".into(),
             claims: serde_json::json!({}),
             id_token: "t".into(),

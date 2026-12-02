@@ -38,7 +38,7 @@ pub use axum::{AuthRejection, AuthSession};
 pub use config::{ClientAuth, Config, ConfigError};
 pub use cookie::{CookieKeys, KeyError};
 pub use provider::ProviderError;
-pub use session::{LoginState, PendingLogin, ReturnTo, Session, SessionId, UnixMillis};
+pub use session::{Deployment, LoginState, PendingLogin, ReturnTo, Session, SessionId, UnixMillis};
 #[cfg(feature = "dynamodb")]
 pub use store::DynamoStore;
 #[cfg(feature = "postgres")]
@@ -86,6 +86,10 @@ struct Inner {
     config: Config,
     provider: Provider,
     storage: Storage,
+    /// Put in every login and session this deployment makes. In store mode a
+    /// record with another one is treated as absent (cookie mode binds the
+    /// same through the AAD).
+    deployment: Deployment,
 }
 
 /// Why reading or writing a session failed. Never the browser's fault.
@@ -135,11 +139,16 @@ impl Bff {
         storage: impl Into<Storage>,
     ) -> Result<Self, ProviderError> {
         let provider = Provider::discover(&config).await?;
+        let deployment = Deployment {
+            issuer: config.issuer.clone(),
+            client_id: config.client_id.clone(),
+        };
         Ok(Self {
             inner: Arc::new(Inner {
                 config,
                 provider,
                 storage: storage.into(),
+                deployment,
             }),
         })
     }
@@ -153,10 +162,12 @@ impl Bff {
             config,
             provider,
             storage,
+            deployment,
         } = &*self.inner;
         let state = LoginState::generate();
         let auth = provider.authorize(&state);
         let login = PendingLogin {
+            deployment: deployment.clone(),
             nonce: auth.nonce,
             pkce_verifier: auth.pkce_verifier,
             return_to,
@@ -195,6 +206,7 @@ impl Bff {
             config,
             provider,
             storage,
+            deployment,
         } = &*self.inner;
 
         let login_cookie_name = query.state.as_deref().and_then(cookie::login_cookie_name);
@@ -203,7 +215,16 @@ impl Bff {
         let login = match storage {
             Storage::Store(store) => {
                 let state = flow::match_state(login_cookie, query.state.as_deref())?;
-                flow::accept_login(store.take_login(&state).await?, now)?
+                let login = match store.take_login(&state).await? {
+                    // Another deployment's login, in a shared store: it goes
+                    // back for that deployment to finish.
+                    Some(login) if login.deployment != *deployment => {
+                        store.put_login(&state, login).await?;
+                        None
+                    }
+                    login => login,
+                };
+                flow::accept_login(login, now)?
             }
             Storage::Cookie(keys) => {
                 let opened =
@@ -233,6 +254,7 @@ impl Bff {
         let claims_json = serde_json::to_value(&claims)
             .map_err(|e| Rejection::IdToken(format!("claims are not JSON: {e}")))?;
         let session = Session {
+            deployment: deployment.clone(),
             sub: claims.subject().as_str().to_owned(),
             claims: claims_json,
             id_token: tokens.id_token.to_string(),
@@ -248,10 +270,17 @@ impl Bff {
                 let previous = presented
                     .get(cookie::SESSION_COOKIE)
                     .and_then(SessionId::parse);
-                if let Some(previous) = previous
-                    && let Err(e) = store.delete_session(&previous).await
-                {
-                    warn!(error = %e, "could not delete the session replaced by a new login");
+                if let Some(previous) = previous {
+                    let deleted = match store.get_session(&previous).await {
+                        Ok(Some(s)) if s.deployment == *deployment => {
+                            store.delete_session(&previous).await
+                        }
+                        Ok(_) => Ok(()),
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = deleted {
+                        warn!(error = %e, "could not delete the session replaced by a new login");
+                    }
                 }
                 vec![CookieChange::Set {
                     name: cookie::SESSION_COOKIE.to_owned(),
@@ -287,7 +316,10 @@ impl Bff {
                 else {
                     return Ok(None);
                 };
-                let stored = store.get_session(&id).await?;
+                let stored = store
+                    .get_session(&id)
+                    .await?
+                    .filter(|s| s.deployment == self.inner.deployment);
                 let live = flow::live_session(stored.clone(), UnixMillis::now());
                 if stored.is_some()
                     && live.is_none()
@@ -325,6 +357,7 @@ impl Bff {
             config,
             provider,
             storage,
+            deployment,
         } = &*self.inner;
         let id_token_hint = match storage {
             Storage::Store(store) => {
@@ -332,11 +365,14 @@ impl Bff {
                     .get(cookie::SESSION_COOKIE)
                     .and_then(SessionId::parse);
                 match id {
-                    Some(id) => {
-                        let hint = store.get_session(&id).await?.map(|s| s.id_token);
-                        store.delete_session(&id).await?;
-                        hint
-                    }
+                    Some(id) => match store.get_session(&id).await? {
+                        Some(s) if s.deployment == *deployment => {
+                            store.delete_session(&id).await?;
+                            Some(s.id_token)
+                        }
+                        // Absent, or another deployment's: nothing to end here.
+                        _ => None,
+                    },
                     None => None,
                 }
             }

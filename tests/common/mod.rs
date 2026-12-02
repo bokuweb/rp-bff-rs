@@ -19,7 +19,9 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use rp_bff::{AuthSession, Bff, ClientAuth, Config, CookieKeys, MemoryStore, Storage};
+use rp_bff::{
+    AuthSession, Bff, ClientAuth, Config, CookieKeys, MemoryStore, SessionStore, Storage,
+};
 use rsa::{RsaPrivateKey, pkcs8::DecodePrivateKey, traits::PublicKeyParts};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -523,6 +525,8 @@ pub struct Opts {
     pub advertise_iss: bool,
     pub login_ttl: Duration,
     pub session_ttl: Duration,
+    /// Store mode only; a fresh `MemoryStore` when `None`.
+    pub store: Option<Arc<dyn SessionStore>>,
 }
 
 impl Default for Opts {
@@ -535,6 +539,7 @@ impl Default for Opts {
             advertise_iss: true,
             login_ttl: Duration::from_secs(600),
             session_ttl: Duration::from_secs(3600),
+            store: None,
         }
     }
 }
@@ -577,7 +582,9 @@ impl Rp {
         .post_logout_redirect_uri(&format!("{base}/"))
         .unwrap();
         let storage = match opts.mode {
-            Mode::Store => Storage::from(Arc::new(MemoryStore::new())),
+            Mode::Store => {
+                Storage::Store(opts.store.unwrap_or_else(|| Arc::new(MemoryStore::new())))
+            }
             Mode::Cookie => {
                 Storage::Cookie(opts.keys.unwrap_or_else(|| CookieKeys::new(KEY_A, [])))
             }

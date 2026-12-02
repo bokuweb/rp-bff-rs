@@ -133,9 +133,18 @@ impl From<ReturnTo> for String {
     }
 }
 
+/// The OP and client a login or session was made for. Deployments that share
+/// a store do not accept each other's records.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deployment {
+    pub issuer: String,
+    pub client_id: String,
+}
+
 /// A login that has been started and not yet completed. Single use.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PendingLogin {
+    pub deployment: Deployment,
     pub nonce: String,
     pub pkce_verifier: String,
     pub return_to: ReturnTo,
@@ -154,6 +163,7 @@ impl fmt::Debug for PendingLogin {
 /// An authenticated user. Tokens live here, never in the browser.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
+    pub deployment: Deployment,
     pub sub: String,
     /// The verified ID token claims.
     pub claims: serde_json::Value,

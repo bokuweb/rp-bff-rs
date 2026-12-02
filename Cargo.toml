@@ -39,4 +39,5 @@ sha2 = "0.10"
 
 [[example]]
 name = "app"
+test = true
 required-features = ["dynamodb", "postgres"]

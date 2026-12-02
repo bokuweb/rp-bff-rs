@@ -85,7 +85,7 @@ impl AppConfig {
                 Ok(key) if !key.is_empty() => StoreKind::Cookie {
                     key,
                     previous: env::var("COOKIE_PREVIOUS_KEYS")
-                        .map(|v| v.split(',').map(str::to_owned).collect())
+                        .map(|v| split_keys(&v))
                         .unwrap_or_default(),
                 },
                 _ => {
@@ -118,5 +118,29 @@ impl AppConfig {
                 .map(|s| s.split_whitespace().map(str::to_owned).collect()),
             store,
         })
+    }
+}
+
+/// `COOKIE_PREVIOUS_KEYS`: comma-separated, and an empty part (an empty
+/// variable, a trailing comma) is not a key.
+fn split_keys(list: &str) -> Vec<String> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_keys;
+
+    #[test]
+    fn empty_parts_are_not_keys() {
+        assert_eq!(split_keys(""), Vec::<String>::new());
+        assert_eq!(split_keys("a,b,"), ["a", "b"]);
+        assert_eq!(split_keys(",a,,b"), ["a", "b"]);
+        assert_eq!(split_keys(" a , b "), ["a", "b"]);
+        assert_eq!(split_keys(" , "), Vec::<String>::new());
     }
 }

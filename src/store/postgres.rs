@@ -22,6 +22,11 @@ use crate::session::{LoginState, PendingLogin, Session, SessionId, UnixMillis};
 const LOGIN: &str = "login";
 const SESSION: &str = "session";
 
+/// The index is called `<table>_expires_at_idx`, 15 bytes more, and Postgres
+/// cuts identifiers at 63 bytes. A longer table name would get its index name
+/// cut, and two such tables could then collide on one index name.
+const MAX_TABLE_BYTES: usize = 48;
+
 pub struct PostgresStore {
     pool: PgPool,
     table: String,
@@ -29,17 +34,19 @@ pub struct PostgresStore {
 
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "{0:?} is not a plain table name (ASCII letters, digits and `_`, not starting with a digit, at most 63 bytes)"
+    "{0:?} is not a usable table name (ASCII letters, digits and `_`, not starting with a digit, at most 48 bytes)"
 )]
 struct InvalidTableName(String);
 
 impl PostgresStore {
-    /// `table` is spliced into SQL, so it must be a plain identifier:
-    /// ASCII letters, digits and `_`, not starting with a digit.
+    /// `table` is spliced into SQL (always double-quoted, so reserved words
+    /// such as `user` work, and the case is kept), so it must be a plain
+    /// identifier: ASCII letters, digits and `_`, not starting with a digit,
+    /// at most 48 bytes.
     pub fn new(pool: PgPool, table: impl Into<String>) -> Result<Self, StoreError> {
         let table = table.into();
         let plain = !table.is_empty()
-            && table.len() <= 63
+            && table.len() <= MAX_TABLE_BYTES
             && !table.starts_with(|c: char| c.is_ascii_digit())
             && table
                 .bytes()
@@ -54,6 +61,7 @@ impl PostgresStore {
     /// Safe to run on every start.
     pub async fn migrate(&self) -> Result<(), StoreError> {
         let t = &self.table;
+        let q = self.quoted();
         let mut tx = self.pool.begin().await.map_err(store_error)?;
         // `CREATE … IF NOT EXISTS` is not safe when several instances start
         // at once; the lock makes them take turns.
@@ -63,7 +71,7 @@ impl PostgresStore {
             .await
             .map_err(store_error)?;
         sqlx::query(&format!(
-            "CREATE TABLE IF NOT EXISTS {t} (\
+            "CREATE TABLE IF NOT EXISTS {q} (\
                 kind text NOT NULL, \
                 key text NOT NULL, \
                 data text NOT NULL, \
@@ -74,7 +82,7 @@ impl PostgresStore {
         .await
         .map_err(store_error)?;
         sqlx::query(&format!(
-            "CREATE INDEX IF NOT EXISTS {t}_expires_at_idx ON {t} (expires_at)"
+            "CREATE INDEX IF NOT EXISTS \"{t}_expires_at_idx\" ON {q} (expires_at)"
         ))
         .execute(&mut *tx)
         .await
@@ -82,11 +90,16 @@ impl PostgresStore {
         tx.commit().await.map_err(store_error)
     }
 
+    /// The table name as a quoted identifier. `new` allows no `"` in it.
+    fn quoted(&self) -> String {
+        format!("\"{}\"", self.table)
+    }
+
     /// Deletes every row whose `expires_at` has passed and returns how many.
     pub async fn delete_expired(&self) -> Result<u64, StoreError> {
         let done = sqlx::query(&format!(
             "DELETE FROM {} WHERE expires_at <= $1",
-            self.table
+            self.quoted()
         ))
         .bind(millis(UnixMillis::now()))
         .execute(&self.pool)
@@ -107,7 +120,7 @@ impl PostgresStore {
             "INSERT INTO {} (kind, key, data, expires_at) VALUES ($1, $2, $3, $4) \
              ON CONFLICT (kind, key) DO UPDATE \
              SET data = EXCLUDED.data, expires_at = EXCLUDED.expires_at",
-            self.table
+            self.quoted()
         ))
         .bind(kind)
         .bind(key)
@@ -146,7 +159,7 @@ impl SessionStore for PostgresStore {
     async fn take_login(&self, state: &LoginState) -> Result<Option<PendingLogin>, StoreError> {
         let row = sqlx::query_as(&format!(
             "DELETE FROM {} WHERE kind = '{LOGIN}' AND key = $1 RETURNING data",
-            self.table
+            self.quoted()
         ))
         .bind(state.as_str())
         .fetch_optional(&self.pool)
@@ -163,7 +176,7 @@ impl SessionStore for PostgresStore {
     async fn get_session(&self, id: &SessionId) -> Result<Option<Session>, StoreError> {
         let row = sqlx::query_as(&format!(
             "SELECT data FROM {} WHERE kind = '{SESSION}' AND key = $1",
-            self.table
+            self.quoted()
         ))
         .bind(id.as_str())
         .fetch_optional(&self.pool)
@@ -175,7 +188,7 @@ impl SessionStore for PostgresStore {
     async fn delete_session(&self, id: &SessionId) -> Result<(), StoreError> {
         sqlx::query(&format!(
             "DELETE FROM {} WHERE kind = '{SESSION}' AND key = $1",
-            self.table
+            self.quoted()
         ))
         .bind(id.as_str())
         .execute(&self.pool)

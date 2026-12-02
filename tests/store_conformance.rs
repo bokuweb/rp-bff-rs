@@ -32,13 +32,12 @@ fn session(sub: &str) -> Session {
     }
 }
 
-/// A fresh name per run, usable as a DynamoDB or Postgres table name.
+/// A fresh name per run, usable as a DynamoDB or Postgres table name (Postgres
+/// takes at most 48 bytes).
 #[cfg(any(feature = "dynamodb", feature = "postgres"))]
 fn fresh_table(prefix: &str) -> String {
-    format!(
-        "{prefix}_{}",
-        SessionId::generate().as_str().replace('-', "x")
-    )
+    let id = SessionId::generate().as_str().replace('-', "x");
+    format!("{prefix}_{}", &id[..30])
 }
 
 async fn conformance(store: Arc<dyn SessionStore>) {
@@ -205,7 +204,7 @@ mod postgres {
     }
 
     async fn drop_table(pool: &PgPool, table: &str) {
-        sqlx::query(&format!("DROP TABLE {table}"))
+        sqlx::query(&format!("DROP TABLE \"{table}\""))
             .execute(pool)
             .await
             .unwrap();
@@ -222,6 +221,37 @@ mod postgres {
 
         conformance(Arc::new(store)).await;
 
+        drop_table(&pool, &table).await;
+    }
+
+    #[tokio::test]
+    async fn a_reserved_word_is_a_usable_table_name() {
+        let Some(pool) = pool().await else { return };
+        let store = PostgresStore::new(pool.clone(), "user").unwrap();
+        store.migrate().await.unwrap();
+        conformance(Arc::new(store)).await;
+        drop_table(&pool, "user").await;
+    }
+
+    /// The longest name keeps its `expires_at` index under its own name.
+    #[tokio::test]
+    async fn the_longest_table_name_still_gets_its_index() {
+        let Some(pool) = pool().await else { return };
+        let table = format!("{:z<48}", fresh_table("rp_bff_long").to_lowercase());
+        assert_eq!(table.len(), 48);
+        let store = PostgresStore::new(pool.clone(), &table).unwrap();
+        store.migrate().await.unwrap();
+        let indexes: Vec<(String,)> =
+            sqlx::query_as("SELECT indexname::text FROM pg_indexes WHERE tablename = $1")
+                .bind(&table)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let indexes: Vec<_> = indexes.into_iter().map(|(n,)| n).collect();
+        assert!(
+            indexes.contains(&format!("{table}_expires_at_idx")),
+            "{indexes:?}"
+        );
         drop_table(&pool, &table).await;
     }
 
@@ -290,10 +320,13 @@ mod postgres {
         let pool = PgPoolOptions::new()
             .connect_lazy("postgres://u@localhost/db")
             .unwrap();
-        for ok in ["rp_bff", "_t", "T1"] {
+        let longest = "a".repeat(48);
+        for ok in ["rp_bff", "_t", "T1", "user", longest.as_str()] {
             assert!(PostgresStore::new(pool.clone(), ok).is_ok(), "{ok}");
         }
+        let too_long = "a".repeat(49);
         for bad in [
+            too_long.as_str(),
             "",
             "1a",
             "a-b",

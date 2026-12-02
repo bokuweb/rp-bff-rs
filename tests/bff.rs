@@ -542,6 +542,20 @@ async fn starting_a_login_removes_unreadable_login_cookies(mode) {
     );
 }
 
+async fn a_logout_without_a_session_cookie_touches_no_cookie(mode) {
+    // A cross-site form POST carries no SameSite=Lax cookie. Its response
+    // must not clear the session the browser holds (a forced logout).
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    let out = b.post(&rp.url("/auth/logout")).await;
+    assert_eq!(out.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        out.set_cookies(),
+        Vec::<String>::new(),
+        "logout without a session cookie set cookies"
+    );
+}
+
 async fn malformed_callback_query_gets_the_uniform_400(mode) {
     let rp = Rp::start(Opts::mode(mode)).await;
     let mut b = Browser::new();

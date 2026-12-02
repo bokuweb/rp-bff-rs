@@ -361,7 +361,13 @@ impl Bff {
     /// The cookie changes that end the session in the browser.
     pub(crate) fn logout_cookies(&self, presented: &Presented) -> Vec<CookieChange> {
         match &self.inner.storage {
-            Storage::Store(_) => vec![CookieChange::Remove(cookie::SESSION_COOKIE.to_owned())],
+            // Only a cookie the browser sent: a cross-site POST carries none,
+            // and clearing one anyway would be a forced logout.
+            Storage::Store(_) => presented
+                .get(cookie::SESSION_COOKIE)
+                .map(|_| CookieChange::Remove(cookie::SESSION_COOKIE.to_owned()))
+                .into_iter()
+                .collect(),
             Storage::Cookie(_) => cookie::clear_session(presented),
         }
     }

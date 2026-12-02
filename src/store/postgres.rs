@@ -38,7 +38,9 @@ impl PostgresStore {
         let plain = !table.is_empty()
             && table.len() <= 63
             && !table.starts_with(|c: char| c.is_ascii_digit())
-            && table.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            && table
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
         if !plain {
             return Err(StoreError(Box::new(InvalidTableName(table))));
         }

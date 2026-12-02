@@ -10,6 +10,8 @@
 
 use std::{collections::HashMap, time::Duration};
 
+use super::{SessionStore, StoreError};
+use crate::session::{LoginState, PendingLogin, Session, SessionId, UnixMillis};
 use async_trait::async_trait;
 use aws_sdk_dynamodb::{
     Client,
@@ -19,8 +21,6 @@ use aws_sdk_dynamodb::{
         ScalarAttributeType, TableStatus, TimeToLiveSpecification,
     },
 };
-use super::{SessionStore, StoreError};
-use crate::session::{LoginState, PendingLogin, Session, SessionId, UnixMillis};
 use serde::{Serialize, de::DeserializeOwned};
 
 const PK: &str = "pk";
@@ -187,18 +187,30 @@ impl SessionStore for DynamoStore {
     }
 
     /// One `DeleteItem` that returns the old item. Of two concurrent callbacks
-    /// for the same state, DynamoDB hands the item to only one.
+    /// for the same state, DynamoDB hands the item to only one. The condition
+    /// makes the loser fail instead of deleting nothing, which DynamoDB Local
+    /// needs to stay exclusive under concurrency.
     async fn take_login(&self, state: &LoginState) -> Result<Option<PendingLogin>, StoreError> {
         let out = self
             .client
             .delete_item()
             .table_name(&self.table)
             .key(PK, AttributeValue::S(login_key(state)))
+            .condition_expression("attribute_exists(#pk)")
+            .expression_attribute_names("#pk", PK)
             .return_values(ReturnValue::AllOld)
             .send()
-            .await
-            .map_err(store_error)?;
-        out.attributes().map(decode).transpose()
+            .await;
+        match out {
+            Ok(out) => out.attributes().map(decode).transpose(),
+            Err(e)
+                if e.as_service_error()
+                    .is_some_and(|s| s.is_conditional_check_failed_exception()) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(store_error(e)),
+        }
     }
 
     async fn put_session(&self, id: &SessionId, session: Session) -> Result<(), StoreError> {

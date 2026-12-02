@@ -27,4 +27,6 @@ jsonwebtoken = "9"
 rsa = { version = "0.9", features = ["pem"] }
 tokio = { version = "1", features = ["full"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+aws-config = "1.13"
+aws-sdk-dynamodb = "1.141"
 sha2 = "0.10"

@@ -70,14 +70,18 @@ client の認証は既定で `client_secret_basic` です。`Config::client_auth
 
 ## 例
 
+[examples/app](examples/app) は、アプリに組み込む形をひとまとめにした例です。自前の `AppState`（`FromRef<AppState> for Bff`）、ログインの有無で変わる HTML のページ（`/`）、`AuthSession` の後ろの JSON API（`/api/me`、`/api/notes`）、書き込み route の CSRF 対策（`Sec-Fetch-Site` と `Origin` の確認）を含みます。
+
 ```bash
 ISSUER=https://auth.example.com CLIENT_ID=app CLIENT_SECRET=secret \
 REDIRECT_URI=http://localhost:8080/auth/callback PORT=8080 \
-  cargo run --example basic
+  cargo run --example app
 ```
 
-`http://localhost:8080/auth/login?return_to=/me` を開くと、ログインした後に `/me` が claims を返します。issuer と URI は https が必須で、http は loopback のホストだけ受けます。
+`http://localhost:8080/` を開いてログインします。issuer と URI は https が必須で、http は loopback のホストだけ受けます。
+
+DB が要るかどうかは、動かすプロセスの数で決まります。1 プロセスなら `MemoryStore` で足り、再起動でセッションが消えるだけです。複数のプロセスで動かすなら、ログインを始めたプロセスと終えるプロセスが別になりうるので、共有の store が要ります。例の `STORE=dynamodb` は [examples/app/dynamodb.rs](examples/app/dynamodb.rs) の `DynamoStore` を使い、DynamoDB Local で 2 プロセスを動かす手順は [examples/app/main.rs](examples/app/main.rs) の冒頭にあります。
 
 ## 本物の OP での確認
 
-`e2e/run.sh basic`（または `post`）で、`examples/basic` を [oidc-provider](https://github.com/panva/node-oidc-provider)（OpenID 認定の Node 実装）につなぎ、ログイン、保護された route、callback の再送の拒否、ログアウトまでを通します。Node が要ります。
+`e2e/run.sh basic`（または `post`）で、例のアプリを [oidc-provider](https://github.com/panva/node-oidc-provider)（OpenID 認定の Node 実装）につなぎ、ログイン、保護された route、callback の再送の拒否、ログアウトまでを通します。Node が要ります。

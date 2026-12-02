@@ -1,0 +1,136 @@
+//! A realistic app embedding `rp-bff`: the BFF routes, an app-owned state
+//! (per-user notes), a CSRF guard, and a choice of session store.
+//!
+//! Routes: `GET /` (HTML), `GET /api/me`, `GET|POST /api/notes`, and the
+//! crate's `/auth/login`, `/auth/callback`, `POST /auth/logout`, `/auth/session`.
+//!
+//! # Do I need a database?
+//!
+//! One instance: no. `MemoryStore` (the default here) is enough, and sessions
+//! only disappear when the process restarts. Several instances: yes. A login
+//! started on one instance must finish on another, and a session made on one
+//! must be seen by all. Implement `SessionStore` on a shared store, here
+//! DynamoDB (`dynamodb.rs`).
+//!
+//! # Run with the memory store
+//!
+//! ```sh
+//! ISSUER=http://localhost:3000 CLIENT_ID=app CLIENT_SECRET=secret \
+//! REDIRECT_URI=http://localhost:8080/auth/callback PORT=8080 \
+//!   cargo run --example app
+//! ```
+//!
+//! Open `http://localhost:8080/`. Optional: `POST_LOGOUT_REDIRECT_URI`,
+//! `CLIENT_AUTH=post` (default `basic`), `SCOPES="profile email"` (`openid` is
+//! always sent), `RUST_LOG`.
+//!
+//! # Run two instances on DynamoDB Local
+//!
+//! ```sh
+//! docker run -p 8000:8000 amazon/dynamodb-local
+//!
+//! export STORE=dynamodb DYNAMODB_CREATE_TABLE=1 \
+//!   AWS_ENDPOINT_URL=http://localhost:8000 AWS_REGION=us-east-1 \
+//!   AWS_ACCESS_KEY_ID=dummy AWS_SECRET_ACCESS_KEY=dummy \
+//!   ISSUER=http://localhost:3000 CLIENT_ID=app CLIENT_SECRET=secret
+//! PORT=8080 REDIRECT_URI=http://localhost:8080/auth/callback cargo run --example app
+//! PORT=8081 REDIRECT_URI=http://localhost:8081/auth/callback cargo run --example app
+//! ```
+//!
+//! Both instances share the table `DYNAMODB_TABLE` (default `rp-bff-sessions`).
+//! Log in on :8080, then open `http://localhost:8081/`: browsers do not scope
+//! cookies by port, so the same session cookie reaches the other instance, and
+//! it is found in DynamoDB. In AWS, create the table with your IaC (string key
+//! `pk`, TTL attribute `ttl`) and leave `DYNAMODB_CREATE_TABLE` unset.
+//!
+//! The notes are in memory in each instance and are not shared.
+
+mod config;
+mod dynamodb;
+mod web;
+
+use std::{
+    collections::HashMap,
+    process::ExitCode,
+    sync::{Arc, Mutex},
+};
+
+use rp_bff::{Bff, ClientAuth, Config, MemoryStore, SessionStore};
+use tracing_subscriber::EnvFilter;
+
+use config::{AppConfig, StoreKind};
+use dynamodb::DynamoStore;
+use web::AppState;
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,rp_bff=debug".into()),
+        )
+        .init();
+
+    let app_config = match AppConfig::from_env() {
+        Ok(c) => c,
+        Err(problems) => {
+            eprintln!("invalid configuration:\n{problems}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match run(app_config).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(app: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let mut config = Config::new(
+        &app.issuer,
+        &app.client_id,
+        &app.client_secret,
+        &app.redirect_uri,
+    )?;
+    if app.client_auth_post {
+        config = config.client_auth(ClientAuth::Post);
+    }
+    if let Some(scopes) = &app.scopes {
+        config = config.scopes(scopes);
+    }
+    if let Some(uri) = &app.post_logout_redirect_uri {
+        config = config.post_logout_redirect_uri(uri)?;
+    }
+
+    let store: Arc<dyn SessionStore> = match app.store {
+        StoreKind::Memory => Arc::new(MemoryStore::new()),
+        StoreKind::DynamoDb {
+            table,
+            create_table,
+        } => {
+            let aws = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .load()
+                .await;
+            let store = DynamoStore::new(aws_sdk_dynamodb::Client::new(&aws), table);
+            if create_table {
+                store.create_table_if_missing().await?;
+            }
+            Arc::new(store)
+        }
+    };
+
+    let origin = url::Url::parse(&app.redirect_uri)?
+        .origin()
+        .ascii_serialization();
+    let state = AppState {
+        bff: Bff::discover(config, store).await?,
+        notes: Arc::new(Mutex::new(HashMap::new())),
+        origin: origin.into(),
+    };
+
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", app.port)).await?;
+    tracing::info!("listening on {}", listener.local_addr()?);
+    axum::serve(listener, web::router(state)).await?;
+    Ok(())
+}

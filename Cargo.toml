@@ -7,7 +7,6 @@ license = "MIT"
 
 [dependencies]
 axum = "0.8"
-axum-extra = { version = "0.10", features = ["cookie"] }
 openidconnect = "4.1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
@@ -21,6 +20,8 @@ tracing = "0.1"
 url = "2"
 time = { version = "0.3", default-features = false }
 async-trait = "0.1"
+# Without `percent-encode`: cookie names are matched exactly as the browser sent them.
+cookie = "0.18"
 aes-gcm = "0.10"
 aws-sdk-dynamodb = { version = "1.141", optional = true, default-features = false, features = ["default-https-client", "rt-tokio"] }
 sqlx = { version = "0.8", optional = true, default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "json"] }

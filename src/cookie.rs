@@ -284,9 +284,8 @@ pub(crate) fn set_session(
         .collect())
 }
 
-/// Removes every chunk the browser sent. A cookie that was not sent cannot be
-/// removed (the cookie jar writes nothing for it), so nothing is added for a
-/// chunk that is not there.
+/// Removes every chunk the browser sent. Which chunks a browser holds is
+/// known only from what it sent.
 pub(crate) fn clear_session(presented: &Presented) -> Vec<CookieChange> {
     let mut indexes: Vec<usize> = presented.chunks().into_iter().map(|(i, _)| i).collect();
     indexes.sort_unstable();

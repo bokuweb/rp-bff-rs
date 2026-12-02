@@ -40,6 +40,8 @@ AuthSession           … アプリのハンドラが使う extractor。セッ�
 
 Cookie はどれも `Path=/; Secure; HttpOnly; SameSite=Lax` です。
 
+リクエストの Cookie は、名前を送られたとおりに読み、percent-decode しません。`__%48ost-bff-session` のような名前は、ブラウザから見ると `__Host-` で始まらないので、別のサブドメインや http の応答からでも置けます。これを `__Host-bff-session` として読むと、セッション固定や login CSRF になり、本物の Cookie を上書きもできてしまいます。
+
 ### `Storage::Cookie` のとき
 
 store を使わず、store に置くはずのものを AES-256-GCM で暗号化して Cookie に入れます。乱数の nonce を毎回作り、AAD に Cookie の名前、issuer、client_id を入れるので、別の名前の Cookie や、同じ鍵を使う別の環境の Cookie を持ってきても開けません。選び方と注意は [sessions.md](sessions.md) にあります。

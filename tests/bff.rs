@@ -42,6 +42,15 @@ fn assert_generic_400(resp: &Resp) {
     );
 }
 
+/// Names that a browser does not treat as `__Host-` (so a sibling subdomain or
+/// a plain-http response can set them) but that percent-decode to `name`.
+fn encoded_twins(name: &str) -> [String; 2] {
+    [
+        name.replacen("__Host", "__%48ost", 1),
+        name.replacen("__", "%5F%5F", 1),
+    ]
+}
+
 async fn session_status(rp: &Rp, b: &mut Browser) -> StatusCode {
     b.get(&rp.url("/auth/session")).await.status
 }
@@ -433,6 +442,64 @@ async fn a_huge_expires_in_does_not_expire_the_access_token(mode) {
     let mut b = Browser::new();
     rp.login(&mut b, None).await;
     assert_eq!(b.get(&rp.url("/token")).await.body, "access-token-1");
+}
+
+async fn a_session_cookie_under_an_encoded_name_is_not_a_session(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut attacker = Browser::new();
+    rp.login(&mut attacker, None).await;
+    for twin in 0..2 {
+        // Session fixation: the attacker's session, tossed into the victim's browser.
+        let mut victim = Browser::new();
+        for (name, value) in attacker.cookies(&rp.base) {
+            victim.set_cookie(&rp.base, &encoded_twins(&name)[twin], &value);
+        }
+        let me = victim.get(&rp.url("/me")).await;
+        assert_eq!(me.status, StatusCode::UNAUTHORIZED, "{}", encoded_twins(mode.session_cookie())[twin]);
+        assert_eq!(session_status(&rp, &mut victim).await, StatusCode::UNAUTHORIZED);
+    }
+}
+
+async fn a_login_cookie_under_an_encoded_name_does_not_finish_a_login(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    for twin in 0..2 {
+        // Login CSRF: the attacker's login, finished in the victim's browser.
+        let mut attacker = Browser::new();
+        let (login, callback) = rp.begin(&mut attacker, Some("/dashboard")).await;
+        let name = login_cookie_name(&query(&login.location())["state"]);
+        let value = attacker.cookie(&rp.base, &name).unwrap();
+        let mut victim = Browser::new();
+        victim.set_cookie(&rp.base, &encoded_twins(&name)[twin], &value);
+        assert_generic_400(&victim.get(&callback).await);
+        assert_eq!(session_status(&rp, &mut victim).await, StatusCode::UNAUTHORIZED);
+    }
+}
+
+async fn an_encoded_twin_does_not_override_the_real_session_cookie(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut victim = Browser::new();
+    rp.login(&mut victim, None).await;
+    rp.op.set(|b| b.sub = "attacker".into());
+    let mut attacker = Browser::new();
+    rp.login(&mut attacker, None).await;
+    for twin in 0..2 {
+        // The tossed cookie comes last: browsers order equal-path cookies by
+        // creation time, and it was set after the victim logged in.
+        let header = victim
+            .cookies(&rp.base)
+            .into_iter()
+            .chain(
+                attacker
+                    .cookies(&rp.base)
+                    .into_iter()
+                    .map(|(name, value)| (encoded_twins(&name)[twin].clone(), value)),
+            )
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let me = victim.get_with_cookie_header(&rp.url("/me"), &header).await;
+        assert_eq!(me.body, format!("hello {SUB}"));
+    }
 }
 
 async fn malformed_callback_query_gets_the_uniform_400(mode) {

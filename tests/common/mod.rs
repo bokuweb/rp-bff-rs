@@ -78,6 +78,8 @@ pub struct Behavior {
     pub id_token_padding: usize,
     /// `expires_in` of the access token, in seconds.
     pub access_token_ttl: u64,
+    /// The `sub` of the ID token.
+    pub sub: String,
 }
 
 #[derive(Clone, Debug)]
@@ -134,6 +136,7 @@ impl FakeOp {
                 jwks_keys: vec![0],
                 id_token_padding: 0,
                 access_token_ttl: 3600,
+                sub: SUB.to_owned(),
             }),
             authorize_requests: Mutex::default(),
             token_requests: Mutex::default(),
@@ -320,7 +323,7 @@ async fn token(
         .as_secs();
     let mut claims = json!({
         "iss": op.issuer,
-        "sub": SUB,
+        "sub": behavior.sub,
         "aud": CLIENT_ID,
         "iat": now,
         "exp": now + 300,
@@ -402,6 +405,23 @@ impl Browser {
 
     pub async fn post(&mut self, url: &str) -> Resp {
         self.send(self.client.post(url), url).await
+    }
+
+    /// A GET with exactly this `Cookie` header, in this order, instead of the
+    /// jar's.
+    pub async fn get_with_cookie_header(&self, url: &str, cookie: &str) -> Resp {
+        let res = self
+            .client
+            .get(url)
+            .header(header::COOKIE, cookie)
+            .send()
+            .await
+            .unwrap();
+        Resp {
+            status: res.status(),
+            headers: res.headers().clone(),
+            body: res.text().await.unwrap(),
+        }
     }
 
     pub fn cookie(&self, url: &str, name: &str) -> Option<String> {

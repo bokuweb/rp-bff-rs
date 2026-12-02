@@ -5,11 +5,11 @@ use std::time::Duration;
 use axum::{
     Json, Router,
     extract::{FromRef, FromRequestParts, Query, State, rejection::QueryRejection},
-    http::{HeaderValue, StatusCode, header, request::Parts},
-    response::{IntoResponse, Redirect, Response},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header, request::Parts},
+    response::{AppendHeaders, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
+use cookie::{Cookie, SameSite};
 use serde::Deserialize;
 use tracing::{error, warn};
 
@@ -21,19 +21,37 @@ use crate::{
     session::{ReturnTo, Session, UnixMillis},
 };
 
-fn presented(jar: &CookieJar) -> Presented {
+/// The cookies the request carries, under their names exactly as sent.
+/// Nothing is percent-decoded: a browser stores `__%48ost-bff-session`
+/// without the `__Host-` rules (a sibling subdomain or a plain-http response
+/// can set it), so it must never read as `__Host-bff-session`.
+fn presented(headers: &HeaderMap) -> Presented {
     Presented::new(
-        jar.iter()
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(Cookie::split_parse)
+            .filter_map(Result::ok)
             .map(|c| (c.name().to_owned(), c.value().to_owned())),
     )
 }
 
-/// The jar after the changes. A removal sends `Max-Age=0` for that name.
-fn apply(jar: CookieJar, changes: Vec<CookieChange>) -> CookieJar {
-    changes.into_iter().fold(jar, |jar, change| match change {
-        CookieChange::Set { name, value } => jar.add(cookie(name, value)),
-        CookieChange::Remove(name) => jar.remove(cookie(name, "")),
-    })
+/// The `Set-Cookie` lines for the changes. A removal sends `Max-Age=0`.
+fn set_cookies(
+    changes: Vec<CookieChange>,
+) -> AppendHeaders<impl IntoIterator<Item = (HeaderName, String)>> {
+    AppendHeaders(changes.into_iter().map(|change| {
+        let line = match change {
+            CookieChange::Set { name, value } => cookie(name, value),
+            CookieChange::Remove(name) => {
+                let mut removal = cookie(name, "");
+                removal.make_removal();
+                removal
+            }
+        };
+        (header::SET_COOKIE, line.to_string())
+    }))
 }
 
 impl Bff {
@@ -100,8 +118,7 @@ where
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let bff = Bff::from_ref(state);
-        let jar = CookieJar::from_headers(&parts.headers);
-        match bff.session(&presented(&jar)).await {
+        match bff.session(&presented(&parts.headers)).await {
             Ok(Some(session)) => Ok(AuthSession { session }),
             Ok(None) => Err(AuthRejection::Unauthenticated),
             Err(e) => {
@@ -144,7 +161,6 @@ struct LoginQuery {
 
 async fn login(
     State(bff): State<Bff>,
-    jar: CookieJar,
     query: Result<Query<LoginQuery>, QueryRejection>,
 ) -> Response {
     // A query that does not parse (a repeated `return_to`, say) is the same as none.
@@ -153,17 +169,20 @@ async fn login(
         .and_then(|Query(q)| q.return_to)
         .map_or_else(ReturnTo::root, |r| ReturnTo::parse(&r));
     match bff.start_login(return_to).await {
-        Ok((url, started)) => no_store(
-            (
-                jar.add(login_cookie(
-                    started.state.as_str(),
-                    started.cookie_value,
-                    bff.login_ttl(),
-                )),
-                Redirect::to(url.as_str()),
+        Ok((url, started)) => {
+            let cookie = login_cookie(
+                started.state.as_str(),
+                started.cookie_value,
+                bff.login_ttl(),
+            );
+            no_store(
+                (
+                    AppendHeaders([(header::SET_COOKIE, cookie.to_string())]),
+                    Redirect::to(url.as_str()),
+                )
+                    .into_response(),
             )
-                .into_response(),
-        ),
+        }
         Err(e) => {
             error!(error = %e, "starting a login failed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -173,7 +192,7 @@ async fn login(
 
 async fn callback(
     State(bff): State<Bff>,
-    jar: CookieJar,
+    headers: HeaderMap,
     query: Result<Query<CallbackQuery>, QueryRejection>,
 ) -> Response {
     // Same generic 400 as every other callback failure, not axum's message.
@@ -181,10 +200,10 @@ async fn callback(
         warn!("login callback rejected: the query string did not parse");
         return no_store((StatusCode::BAD_REQUEST, "login failed").into_response());
     };
-    match bff.finish_login(&presented(&jar), &query).await {
+    match bff.finish_login(&presented(&headers), &query).await {
         Ok(done) => no_store(
             (
-                apply(jar, done.cookies),
+                set_cookies(done.cookies),
                 Redirect::to(done.return_to.as_str()),
             )
                 .into_response(),
@@ -200,14 +219,14 @@ async fn callback(
     }
 }
 
-async fn logout(State(bff): State<Bff>, jar: CookieJar) -> Response {
-    let presented = presented(&jar);
-    let jar = apply(jar, bff.logout_cookies(&presented));
+async fn logout(State(bff): State<Bff>, headers: HeaderMap) -> Response {
+    let presented = presented(&headers);
+    let cookies = set_cookies(bff.logout_cookies(&presented));
     match bff.logout(&presented).await {
-        Ok(target) => no_store((jar, Redirect::to(&target)).into_response()),
+        Ok(target) => no_store((cookies, Redirect::to(&target)).into_response()),
         Err(e) => {
             error!(error = %e, "logout failed");
-            (jar, StatusCode::INTERNAL_SERVER_ERROR).into_response()
+            (cookies, StatusCode::INTERNAL_SERVER_ERROR).into_response()
         }
     }
 }

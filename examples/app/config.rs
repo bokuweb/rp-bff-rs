@@ -4,8 +4,19 @@ use std::env;
 
 pub enum StoreKind {
     Memory,
-    DynamoDb { table: String, create_table: bool },
-    Postgres { url: String, table: String },
+    DynamoDb {
+        table: String,
+        create_table: bool,
+    },
+    Postgres {
+        url: String,
+        table: String,
+    },
+    /// The session sealed into the cookie, no store at all.
+    Cookie {
+        key: String,
+        previous: Vec<String>,
+    },
 }
 
 pub struct AppConfig {
@@ -70,9 +81,22 @@ impl AppConfig {
                     StoreKind::Memory
                 }
             },
+            Ok("cookie") => match env::var("COOKIE_KEY") {
+                Ok(key) if !key.is_empty() => StoreKind::Cookie {
+                    key,
+                    previous: env::var("COOKIE_PREVIOUS_KEYS")
+                        .map(|v| v.split(',').map(str::to_owned).collect())
+                        .unwrap_or_default(),
+                },
+                _ => {
+                    problems
+                        .push("COOKIE_KEY (32 bytes, base64) is required when STORE=cookie".into());
+                    StoreKind::Memory
+                }
+            },
             Ok(other) => {
                 problems.push(format!(
-                    "STORE must be memory, dynamodb or postgres, got {other:?}"
+                    "STORE must be memory, dynamodb, postgres or cookie, got {other:?}"
                 ));
                 StoreKind::Memory
             }

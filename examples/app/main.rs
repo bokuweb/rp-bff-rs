@@ -59,6 +59,17 @@
 //! (default `rp_bff`) and the example creates it with `migrate()` at start.
 //! Expired rows stay until `delete_expired()` runs; call it on a timer.
 //!
+//! # Run without a database: the session in an encrypted cookie
+//!
+//! ```sh
+//! export STORE=cookie COOKIE_KEY="$(head -c 32 /dev/urandom | base64)"
+//! ```
+//!
+//! Every instance given the same `COOKIE_KEY` reads the same sessions. To
+//! rotate, set the new key in `COOKIE_KEY` and the old one in
+//! `COOKIE_PREVIOUS_KEYS` (comma separated) until `session_ttl` has passed.
+//! Logout only clears the browser's cookie; see docs/sessions.md.
+//!
 //! The notes are in memory in each instance and are not shared.
 
 mod config;
@@ -70,7 +81,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use rp_bff::{Bff, ClientAuth, Config, DynamoStore, MemoryStore, PostgresStore, SessionStore};
+use rp_bff::{
+    Bff, ClientAuth, Config, CookieKeys, DynamoStore, MemoryStore, PostgresStore, Storage,
+};
 use tracing_subscriber::EnvFilter;
 
 use config::{AppConfig, StoreKind};
@@ -117,8 +130,8 @@ async fn run(app: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         config = config.post_logout_redirect_uri(uri)?;
     }
 
-    let store: Arc<dyn SessionStore> = match app.store {
-        StoreKind::Memory => Arc::new(MemoryStore::new()),
+    let storage: Storage = match app.store {
+        StoreKind::Memory => Arc::new(MemoryStore::new()).into(),
         StoreKind::DynamoDb {
             table,
             create_table,
@@ -130,13 +143,16 @@ async fn run(app: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
             if create_table {
                 store.create_table_if_missing().await?;
             }
-            Arc::new(store)
+            Arc::new(store).into()
         }
         StoreKind::Postgres { url, table } => {
             let pool = sqlx::PgPool::connect(&url).await?;
             let store = PostgresStore::new(pool, table)?;
             store.migrate().await?;
-            Arc::new(store)
+            Arc::new(store).into()
+        }
+        StoreKind::Cookie { key, previous } => {
+            CookieKeys::from_base64(&key, previous.iter().map(String::as_str))?.into()
         }
     };
 
@@ -144,7 +160,7 @@ async fn run(app: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         .origin()
         .ascii_serialization();
     let state = AppState {
-        bff: Bff::discover(config, store).await?,
+        bff: Bff::discover(config, storage).await?,
         notes: Arc::new(Mutex::new(HashMap::new())),
         origin: origin.into(),
     };

@@ -1,8 +1,9 @@
 //! Sealing and chunking for `Storage::Cookie`: no I/O, no framework.
 //!
 //! A value is sealed with AES-256-GCM under the current key, with the cookie's
-//! name as AAD, so a value copied under another name fails to open. The result
-//! is `base64url(nonce || ciphertext)`.
+//! name, the issuer and the client id as AAD (see [`aad`]), so a value copied
+//! under another name, or to a deployment with another issuer or client id,
+//! fails to open. The result is `base64url(nonce || ciphertext)`.
 
 use std::sync::Arc;
 
@@ -21,15 +22,19 @@ const LOGIN_COOKIE_PREFIX: &str = "__Host-bff-login-";
 const LOGIN_COOKIE_ID_LEN: usize = 8;
 
 /// The sealed session is one logical cookie split over `<this>.0`, `.1`, …
-/// This is also its AAD, so every chunk set opens under one name.
+/// This is also the name part of its AAD, so every chunk set opens under one
+/// name.
 pub(crate) const SESSION_AAD: &str = "__Host-bff-sess";
 const CHUNK_PREFIX: &str = "__Host-bff-sess.";
 /// Bytes of value per chunk. With the name and attributes this stays under the
 /// 4096 bytes browsers allow per cookie.
 const CHUNK_BYTES: usize = 3800;
 /// A sealed session needing more is refused rather than sent to a browser that
-/// would drop it.
-const MAX_CHUNKS: usize = 16;
+/// would drop it. 4 chunks are about 15 KB, and proxies commonly cap the whole
+/// request header at 8 to 16 KB.
+const MAX_CHUNKS: usize = 4;
+// The chunk count is written as one digit in front of the sealed value.
+const _: () = assert!(MAX_CHUNKS < 10);
 
 const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
@@ -123,9 +128,16 @@ fn decode_key(s: &str) -> Result<[u8; KEY_LEN], KeyError> {
     <[u8; KEY_LEN]>::try_from(bytes.as_slice()).map_err(|_| KeyError::Length(bytes.len()))
 }
 
+/// The AAD for a cookie called `name`. It binds the issuer and client id too,
+/// so deployments that share a key cannot open each other's cookies. A JSON
+/// array keeps the three parts from running into each other.
+pub(crate) fn aad(issuer: &str, client_id: &str, name: &str) -> String {
+    serde_json::to_string(&[name, issuer, client_id]).expect("strings serialize")
+}
+
 pub(crate) fn seal<T: Serialize>(
     keys: &CookieKeys,
-    name: &str,
+    aad: &str,
     value: &T,
 ) -> Result<String, SealError> {
     let plain = serde_json::to_vec(value)?;
@@ -138,7 +150,7 @@ pub(crate) fn seal<T: Serialize>(
             &GenericArray::from(nonce),
             Payload {
                 msg: &plain,
-                aad: name.as_bytes(),
+                aad: aad.as_bytes(),
             },
         )
         .map_err(|_| SealError::Encrypt)?;
@@ -147,9 +159,10 @@ pub(crate) fn seal<T: Serialize>(
     Ok(URL_SAFE_NO_PAD.encode(out))
 }
 
-/// `None` for anything that is not a value sealed under `name` with one of the
-/// keys: junk, tampering, a value from another cookie, a retired key.
-pub(crate) fn open<T: DeserializeOwned>(keys: &CookieKeys, name: &str, sealed: &str) -> Option<T> {
+/// `None` for anything that is not a value sealed under `aad` with one of the
+/// keys: junk, tampering, a value from another cookie or deployment, a retired
+/// key.
+pub(crate) fn open<T: DeserializeOwned>(keys: &CookieKeys, aad: &str, sealed: &str) -> Option<T> {
     let bytes = URL_SAFE_NO_PAD.decode(sealed).ok()?;
     let (nonce, ciphertext) = bytes.split_at_checked(NONCE_LEN)?;
     let nonce = GenericArray::from_iter(nonce.iter().copied());
@@ -158,7 +171,7 @@ pub(crate) fn open<T: DeserializeOwned>(keys: &CookieKeys, name: &str, sealed: &
             &nonce,
             Payload {
                 msg: ciphertext,
-                aad: name.as_bytes(),
+                aad: aad.as_bytes(),
             },
         )
         .ok()
@@ -232,19 +245,28 @@ fn chunk_index(name: &str) -> Option<usize> {
 
 /// Puts the sealed session in chunks, and removes the higher-numbered chunks
 /// an earlier, longer session left in the browser.
+///
+/// The value starts with the number of chunks, `<n>.`, so a reader joins
+/// exactly that many and ignores higher chunks left over from another session
+/// (a concurrent login's response cannot remove chunks its request never
+/// presented).
 pub(crate) fn set_session(
     sealed: &str,
     presented: &Presented,
 ) -> Result<Vec<CookieChange>, SealError> {
+    // One digit and a dot, because `MAX_CHUNKS < 10`.
+    let count = (sealed.len() + 2).div_ceil(CHUNK_BYTES);
+    if count > MAX_CHUNKS {
+        return Err(SealError::TooLarge(count));
+    }
+    let value = format!("{count}.{sealed}");
     // base64url is ASCII, so any byte boundary is a char boundary.
-    let chunks: Vec<&str> = sealed
+    let chunks: Vec<&str> = value
         .as_bytes()
         .chunks(CHUNK_BYTES)
         .map(|c| std::str::from_utf8(c).expect("base64url is ASCII"))
         .collect();
-    if chunks.len() > MAX_CHUNKS {
-        return Err(SealError::TooLarge(chunks.len()));
-    }
+    debug_assert_eq!(chunks.len(), count);
     let stale = presented
         .chunks()
         .into_iter()
@@ -262,10 +284,11 @@ pub(crate) fn set_session(
         .collect())
 }
 
-/// Removes every chunk the browser has, and chunk 0 whether it has one or not.
+/// Removes every chunk the browser sent. A cookie that was not sent cannot be
+/// removed (the cookie jar writes nothing for it), so nothing is added for a
+/// chunk that is not there.
 pub(crate) fn clear_session(presented: &Presented) -> Vec<CookieChange> {
     let mut indexes: Vec<usize> = presented.chunks().into_iter().map(|(i, _)| i).collect();
-    indexes.push(0);
     indexes.sort_unstable();
     indexes.dedup();
     indexes
@@ -274,19 +297,24 @@ pub(crate) fn clear_session(presented: &Presented) -> Vec<CookieChange> {
         .collect()
 }
 
-/// The sealed session put back together. `None` unless the chunks are exactly
-/// `.0`, `.1`, … `.n` with nothing missing or repeated.
+/// The sealed session put back together: the first `n` chunks, where `n` is
+/// the count at the front of `.0`. `None` if `.0` has no valid count or one of
+/// those chunks is missing. Chunks past `n` are ignored.
 pub(crate) fn join_session(presented: &Presented) -> Option<String> {
-    let mut chunks = presented.chunks();
-    chunks.sort_unstable_by_key(|(i, _)| *i);
-    if chunks.is_empty() || chunks.len() > MAX_CHUNKS {
+    let first = presented.get(&chunk_name(0))?;
+    let (count, head) = first.split_once('.')?;
+    let count = match count.as_bytes() {
+        [d @ b'1'..=b'9'] => usize::from(d - b'0'),
+        _ => return None,
+    };
+    if count > MAX_CHUNKS {
         return None;
     }
-    chunks
-        .iter()
-        .enumerate()
-        .all(|(position, (i, _))| position == *i)
-        .then(|| chunks.iter().map(|(_, v)| *v).collect())
+    let mut sealed = head.to_owned();
+    for i in 1..count {
+        sealed.push_str(presented.get(&chunk_name(i))?);
+    }
+    Some(sealed)
 }
 
 #[cfg(test)]
@@ -317,6 +345,15 @@ mod tests {
         assert_eq!(open::<String>(&keys, "name", &sealed).unwrap(), "hello");
         assert_eq!(open::<String>(&keys, "other", &sealed), None);
         assert!(!sealed.contains("hello"));
+    }
+
+    #[test]
+    fn aad_differs_by_name_issuer_and_client_id() {
+        let base = aad("https://op", "client", "name");
+        assert_ne!(base, aad("https://op", "client", "other"));
+        assert_ne!(base, aad("https://other", "client", "name"));
+        assert_ne!(base, aad("https://op", "other", "name"));
+        assert_ne!(aad("a", "bc", "n"), aad("ab", "c", "n"));
     }
 
     #[test]
@@ -419,11 +456,11 @@ mod tests {
     }
 
     #[test]
-    fn a_gap_or_a_non_canonical_name_is_not_a_session() {
+    fn a_gap_a_bad_count_or_a_non_canonical_name_is_not_a_session() {
         assert_eq!(join_session(&presented(&[])), None);
         assert_eq!(
             join_session(&presented(&[
-                ("__Host-bff-sess.0", "a"),
+                ("__Host-bff-sess.0", "3.a"),
                 ("__Host-bff-sess.2", "c")
             ])),
             None
@@ -433,15 +470,34 @@ mod tests {
             None
         );
         assert_eq!(
-            join_session(&presented(&[("__Host-bff-sess.00", "a")])),
+            join_session(&presented(&[("__Host-bff-sess.00", "1.a")])),
             None
         );
+        for bad in ["a", "0.a", "5.a", "+1.a", "01.a", "x.a", ".a", "10.a"] {
+            assert_eq!(
+                join_session(&presented(&[("__Host-bff-sess.0", bad)])),
+                None,
+                "{bad}"
+            );
+        }
         assert_eq!(
             join_session(&presented(&[
-                ("__Host-bff-sess.0", "a"),
+                ("__Host-bff-sess.0", "2.a"),
                 ("__Host-bff-sess.1", "b")
             ])),
             Some("ab".into())
+        );
+    }
+
+    #[test]
+    fn higher_chunks_past_the_count_are_ignored() {
+        assert_eq!(
+            join_session(&presented(&[
+                ("__Host-bff-sess.0", "1.a"),
+                ("__Host-bff-sess.1", "left over"),
+                ("__Host-bff-sess.3", "left over")
+            ])),
+            Some("a".into())
         );
     }
 
@@ -462,7 +518,13 @@ mod tests {
 
     #[test]
     fn a_session_that_needs_too_many_cookies_is_refused() {
-        let sealed = "a".repeat(CHUNK_BYTES * MAX_CHUNKS + 1);
+        // The `<n>.` prefix takes two bytes of the last chunk.
+        let fits = "a".repeat(CHUNK_BYTES * MAX_CHUNKS - 2);
+        assert_eq!(
+            set_session(&fits, &presented(&[])).unwrap().len(),
+            MAX_CHUNKS
+        );
+        let sealed = "a".repeat(CHUNK_BYTES * MAX_CHUNKS - 1);
         assert!(matches!(
             set_session(&sealed, &presented(&[])),
             Err(SealError::TooLarge(_))
@@ -470,20 +532,13 @@ mod tests {
     }
 
     #[test]
-    fn clearing_removes_every_chunk_and_always_chunk_zero() {
+    fn clearing_removes_the_chunks_the_browser_sent() {
         let browser = presented(&[("__Host-bff-sess.1", "b"), ("__Host-bff-sess.3", "d")]);
         assert_eq!(
             removed(&clear_session(&browser)),
-            [
-                "__Host-bff-sess.0",
-                "__Host-bff-sess.1",
-                "__Host-bff-sess.3"
-            ]
+            ["__Host-bff-sess.1", "__Host-bff-sess.3"]
         );
-        assert_eq!(
-            removed(&clear_session(&presented(&[]))),
-            ["__Host-bff-sess.0"]
-        );
+        assert_eq!(removed(&clear_session(&presented(&[]))), Vec::<&str>::new());
     }
 
     #[test]

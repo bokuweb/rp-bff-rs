@@ -22,7 +22,9 @@ rp-bff では、セッションの置き場所を 2 つから選べます。サ�
 - 鍵は 32 バイトの乱数にし、secret の置き場所（Secrets Manager など）で管理する。鍵の更新は `CookieKeys::new(新しい鍵, [古い鍵])` で行う。暗号化は新しい鍵だけで行い、復号は両方で試す。古い鍵は `session_ttl` が過ぎてから外す
 - ログインの途中の情報（`nonce`、PKCE の verifier、`return_to`）も、暗号化した login Cookie に入れる。callback ではその Cookie を消すので、同じ callback はもう通らない。store の「1 回限り」の代わりに、OP の code が 1 回限りであることと PKCE に頼る
 
-暗号化では、Cookie の名前を AAD（追加認証データ）に入れます。login Cookie の中身を session Cookie に差し替えても、復号が失敗します。分割した session Cookie（`__Host-bff-sess.0`、`.1`、…）は 1 つの Cookie として扱い、AAD は番号を除いた `__Host-bff-sess` です。
+暗号化では、Cookie の名前、issuer、client_id を AAD（追加認証データ）に入れます。login Cookie の中身を session Cookie に差し替えても、復号が失敗します。同じ鍵を共有する別の環境（issuer か client_id が違う）の Cookie も開けません。分割した session Cookie（`__Host-bff-sess.0`、`.1`、…）は 1 つの Cookie として扱い、名前の部分は番号を除いた `__Host-bff-sess` です。
+
+session Cookie は最大 4 個（約 15 KB）までで、超えるとログインが失敗します。プロキシはリクエストヘッダー全体を 8〜16 KB ほどで切ることが多いので、セッションは小さく保ってください（scope を絞る、claims を増やさない）。`.0` の先頭に chunk の個数（`<n>.`）を入れてあるので、読むときは先頭から n 個だけを結合し、それより上の chunk は無視します。ログインが同時に 2 つ終わっても、片方の古い上位 chunk が混ざって読めなくなることはありません。
 
 ## store の選び方（`Storage::Store`）
 

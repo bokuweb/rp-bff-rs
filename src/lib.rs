@@ -171,7 +171,8 @@ impl Bff {
                 let name = cookie::login_cookie_name(state.as_str())
                     .expect("a generated state is token-shaped");
                 let state = state.as_str().to_owned();
-                cookie::seal(keys, &name, &SealedLogin { state, login })?
+                let aad = cookie::aad(&config.issuer, &config.client_id, &name);
+                cookie::seal(keys, &aad, &SealedLogin { state, login })?
             }
         };
         Ok((
@@ -205,10 +206,14 @@ impl Bff {
                 flow::accept_login(store.take_login(&state).await?, now)?
             }
             Storage::Cookie(keys) => {
-                let opened = login_cookie_name
-                    .as_deref()
-                    .zip(login_cookie)
-                    .and_then(|(name, value)| cookie::open::<SealedLogin>(keys, name, value));
+                let opened =
+                    login_cookie_name
+                        .as_deref()
+                        .zip(login_cookie)
+                        .and_then(|(name, value)| {
+                            let aad = cookie::aad(&config.issuer, &config.client_id, name);
+                            cookie::open::<SealedLogin>(keys, &aad, value)
+                        });
                 let sealed = flow::unseal_login(login_cookie, opened)?;
                 flow::match_state(Some(&sealed.state), query.state.as_deref())?;
                 flow::accept_login(Some(sealed.login), now)?
@@ -254,7 +259,8 @@ impl Bff {
                 }]
             }
             Storage::Cookie(keys) => {
-                let sealed = cookie::seal(keys, cookie::SESSION_AAD, &session)?;
+                let aad = cookie::aad(&config.issuer, &config.client_id, cookie::SESSION_AAD);
+                let sealed = cookie::seal(keys, &aad, &session)?;
                 cookie::set_session(&sealed, presented)?
             }
         };
@@ -292,8 +298,13 @@ impl Bff {
                 Ok(live)
             }
             Storage::Cookie(keys) => {
+                let aad = cookie::aad(
+                    &self.inner.config.issuer,
+                    &self.inner.config.client_id,
+                    cookie::SESSION_AAD,
+                );
                 let opened = cookie::join_session(presented)
-                    .and_then(|sealed| cookie::open(keys, cookie::SESSION_AAD, &sealed));
+                    .and_then(|sealed| cookie::open(keys, &aad, &sealed));
                 Ok(flow::live_session(opened, UnixMillis::now()))
             }
         }
@@ -330,9 +341,12 @@ impl Bff {
                 }
             }
             // Expired or not, the hint is still the token the OP issued.
-            Storage::Cookie(keys) => cookie::join_session(presented)
-                .and_then(|sealed| cookie::open::<Session>(keys, cookie::SESSION_AAD, &sealed))
-                .map(|s| s.id_token),
+            Storage::Cookie(keys) => {
+                let aad = cookie::aad(&config.issuer, &config.client_id, cookie::SESSION_AAD);
+                cookie::join_session(presented)
+                    .and_then(|sealed| cookie::open::<Session>(keys, &aad, &sealed))
+                    .map(|s| s.id_token)
+            }
         };
         let post_logout = config.post_logout_redirect_uri.as_ref();
         let Some(endpoint) = provider.end_session_endpoint() else {

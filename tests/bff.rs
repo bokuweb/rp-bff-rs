@@ -697,3 +697,91 @@ async fn cookie_mode_a_callback_cannot_be_replayed_once_the_login_cookie_is_gone
         "the code is exchanged once"
     );
 }
+
+#[tokio::test]
+async fn cookie_mode_concurrent_callbacks_do_not_leave_a_mixed_chunk_set() {
+    let rp = Rp::start(cookie_opts()).await;
+    let mut b = Browser::new();
+    let (_, callback_a) = rp.begin(&mut b, None).await;
+    let (_, callback_b) = rp.begin(&mut b, None).await;
+    // B's request leaves the browser before A's response arrives, so it does
+    // not present any of A's chunks.
+    let mut tab_b = b.clone();
+
+    rp.op.set(|x| x.id_token_padding = BIG);
+    let a = b.get(&callback_a).await;
+    assert_eq!(a.status, StatusCode::SEE_OTHER);
+    assert_eq!(session_chunks(&b, &rp).len(), 4, "A is a 4-chunk session");
+
+    rp.op.set(|x| x.id_token_padding = 0);
+    let resp_b = tab_b.get(&callback_b).await;
+    assert_eq!(resp_b.status, StatusCode::SEE_OTHER);
+    assert!(
+        resp_b
+            .set_cookies()
+            .iter()
+            .all(|c| !c.starts_with(&format!("{CHUNK_PREFIX}1="))),
+        "B's request never saw chunk 1, so it cannot remove it"
+    );
+    // The browser applies B's response on top of A's cookies.
+    b.apply(&rp.base, &resp_b);
+    assert!(
+        session_chunks(&b, &rp).len() > 1,
+        "A's higher chunks are still there"
+    );
+
+    let session = b.get(&rp.url("/auth/session")).await;
+    assert_eq!(session.status, StatusCode::OK);
+    assert_eq!(session.json()["sub"], SUB);
+    let out = b.post(&rp.url("/auth/logout")).await;
+    assert!(
+        query(&out.location()).contains_key("id_token_hint"),
+        "{}",
+        out.location()
+    );
+}
+
+#[tokio::test]
+async fn cookie_mode_session_cookies_do_not_open_under_another_client_id() {
+    let rp_a = Rp::start(cookie_opts()).await;
+    let other = Opts {
+        client_id: "another-client",
+        ..cookie_opts()
+    };
+    let rp_b = Rp::start_on(rp_a.op.clone(), other).await;
+
+    let mut b = Browser::new();
+    rp_a.login(&mut b, None).await;
+    assert_eq!(session_status(&rp_a, &mut b).await, StatusCode::OK);
+    let mut moved = Browser::new();
+    for (name, value) in session_chunks(&b, &rp_a) {
+        moved.set_cookie(&rp_b.base, &name, &value);
+    }
+    assert_eq!(
+        session_status(&rp_b, &mut moved).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn cookie_mode_login_cookies_do_not_open_under_another_client_id() {
+    let rp_a = Rp::start(cookie_opts()).await;
+    let other = Opts {
+        client_id: "another-client",
+        ..cookie_opts()
+    };
+    let rp_b = Rp::start_on(rp_a.op.clone(), other).await;
+
+    let mut b = Browser::new();
+    let (login, callback) = rp_a.begin(&mut b, None).await;
+    let name = login_cookie_name(&query(&login.location())["state"]);
+    let value = b.cookie(&rp_a.base, &name).expect("login cookie");
+    let mut moved = Browser::new();
+    moved.set_cookie(&rp_b.base, &name, &value);
+    let to_b = callback.replacen(&rp_a.base, &rp_b.base, 1);
+    assert_generic_400(&moved.get(&to_b).await);
+    assert!(
+        rp_a.op.token_requests().is_empty(),
+        "the login cookie must be refused before the code is exchanged"
+    );
+}

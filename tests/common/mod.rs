@@ -423,6 +423,22 @@ impl Browser {
             .insert(name.to_owned(), value.to_owned());
     }
 
+    /// Applies a response's `Set-Cookie` lines, as a browser does when the
+    /// response arrives (possibly after later requests were already sent).
+    pub fn apply(&mut self, url: &str, resp: &Resp) {
+        let jar = self.jar.entry(authority(url)).or_default();
+        for line in resp.set_cookies() {
+            let mut parts = line.split(';').map(str::trim);
+            let (name, value) = parts.next().unwrap().split_once('=').unwrap();
+            let removed = parts.any(|p| p.eq_ignore_ascii_case("max-age=0"));
+            if removed {
+                jar.remove(name);
+            } else {
+                jar.insert(name.to_owned(), value.to_owned());
+            }
+        }
+    }
+
     async fn send(&mut self, req: reqwest::RequestBuilder, url: &str) -> Resp {
         let authority = authority(url);
         let mut req = req;
@@ -440,17 +456,7 @@ impl Browser {
             headers: res.headers().clone(),
             body: res.text().await.unwrap(),
         };
-        let jar = self.jar.entry(authority).or_default();
-        for line in resp.set_cookies() {
-            let mut parts = line.split(';').map(str::trim);
-            let (name, value) = parts.next().unwrap().split_once('=').unwrap();
-            let removed = parts.any(|p| p.eq_ignore_ascii_case("max-age=0"));
-            if removed {
-                jar.remove(name);
-            } else {
-                jar.insert(name.to_owned(), value.to_owned());
-            }
-        }
+        self.apply(url, &resp);
         resp
     }
 }
@@ -490,6 +496,7 @@ pub struct Opts {
     /// Cookie mode only; `KEY_A` alone when `None`.
     pub keys: Option<CookieKeys>,
     pub client_auth: ClientAuth,
+    pub client_id: &'static str,
     pub advertise_iss: bool,
     pub login_ttl: Duration,
     pub session_ttl: Duration,
@@ -501,6 +508,7 @@ impl Default for Opts {
             mode: Mode::Store,
             keys: None,
             client_auth: ClientAuth::Basic,
+            client_id: CLIENT_ID,
             advertise_iss: true,
             login_ttl: Duration::from_secs(600),
             session_ttl: Duration::from_secs(3600),
@@ -535,7 +543,7 @@ impl Rp {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let config = Config::new(
             &op.issuer,
-            CLIENT_ID,
+            opts.client_id,
             CLIENT_SECRET,
             &format!("{base}/auth/callback"),
         )

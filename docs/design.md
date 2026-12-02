@@ -42,13 +42,13 @@ Cookie はどれも `Path=/; Secure; HttpOnly; SameSite=Lax` です。
 
 ### `Storage::Cookie` のとき
 
-store を使わず、store に置くはずのものを AES-256-GCM で暗号化して Cookie に入れます。乱数の nonce を毎回作り、AAD に Cookie の名前を入れるので、別の名前の Cookie の中身を持ってきても開けません。選び方と注意は [sessions.md](sessions.md) にあります。
+store を使わず、store に置くはずのものを AES-256-GCM で暗号化して Cookie に入れます。乱数の nonce を毎回作り、AAD に Cookie の名前、issuer、client_id を入れるので、別の名前の Cookie や、同じ鍵を使う別の環境の Cookie を持ってきても開けません。選び方と注意は [sessions.md](sessions.md) にあります。
 
 | 何 | Cookie |
 |---|---|
 | `{state, PendingLogin}` | login Cookie（名前は同じ）。callback で開き、`state` を query と定数時間で比べ、`expires_at` を確かめてから、その Cookie を消す。store は使わない |
-| `Session` | `__Host-bff-sess.0`、`.1`、…。暗号化した値を 3800 バイトずつに分ける。書くときは、ブラウザが持っている古い上位の chunk を消す。読むときは `.0` から欠けなく並んでいなければ拒む。AAD は chunk の番号を除いた `__Host-bff-sess` |
-| ログアウト | 開いたセッションの ID token を `id_token_hint` にし、chunk を全部消す |
+| `Session` | `__Host-bff-sess.0`、`.1`、…。`<n>.` を先頭に付けた暗号化の値を 3800 バイトずつに分ける（最大 4 個）。書くときは、ブラウザが持っている古い上位の chunk を消す。読むときは `.0` の `n` 個だけを結合し、欠けていれば拒む。それより上の chunk は無視する。AAD は chunk の番号を除いた `__Host-bff-sess` に issuer と client_id を足したもの |
+| ログアウト | 開いたセッションの ID token を `id_token_hint` にし、ブラウザが送ってきた chunk を全部消す |
 
 期限は、この形でもコアが `expires_at` で確かめます。
 

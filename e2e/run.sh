@@ -40,5 +40,7 @@ start_rp 3000
 rp_b=
 if [ "$store" != memory ]; then start_rp 3001; rp_b=http://localhost:3001; fi
 trap 'kill $pids 2>/dev/null' EXIT
-for _ in $(seq 50); do curl -sf -o /dev/null http://localhost:3000/ && break; sleep 0.2; done
+for port in 3000 ${rp_b:+3001}; do
+  for _ in $(seq 100); do curl -sf -o /dev/null "http://localhost:$port/" && break; sleep 0.2; done
+done
 RP_B="$rp_b" REVOCATION="$revocation" node drive.mjs

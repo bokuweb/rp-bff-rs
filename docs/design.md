@@ -83,7 +83,6 @@ callback で失敗したときの応答は、理由を区別しない 400 にし
 |---|---|
 | refresh token による更新 | fraim-auth は今のところ下流に refresh token を出す設計ではない。セッションが切れたら入り直す（OP 側のセッションが残っていれば画面は出ない）。セッションは access token より長く残ることがあるので、`AuthSession::access_token()` は期限を過ぎた token を返さない（`None`）。token が要る handler は、そのとき `/auth/login` へ送り直す |
 | API へのプロキシ | アプリのバックエンド自身が BFF なので、ハンドラが `AuthSession` から直接 token を使えばよい |
-| DynamoDB の store | `SessionStore` を実装すれば足せる。必要になった利用者の側で足すか、後で feature として足す |
 | implicit / hybrid、`client_secret_jwt` など | fraim-auth が出さない |
 
 ## 決めていないこと

@@ -4,11 +4,12 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use common::*;
-use rp_bff::ClientAuth;
+use rp_bff::{ClientAuth, CookieKeys};
 use url::Url;
 
 const LOGIN_COOKIE_PREFIX: &str = "__Host-bff-login-";
-const SESSION_COOKIE: &str = "__Host-bff-session";
+/// Every session cookie name, both modes: `__Host-bff-session`, `__Host-bff-sess.N`.
+const SESSION_COOKIE_PREFIX: &str = "__Host-bff-sess";
 
 fn query(url: &str) -> std::collections::HashMap<String, String> {
     Url::parse(url)
@@ -32,8 +33,10 @@ fn assert_cookie_attrs(line: &str) {
 fn assert_generic_400(resp: &Resp) {
     assert_eq!(resp.status, StatusCode::BAD_REQUEST, "body: {}", resp.body);
     assert!(
-        resp.set_cookie(SESSION_COOKIE)
-            .is_none_or(|c| c.contains("Max-Age=0")),
+        resp.set_cookies()
+            .iter()
+            .filter(|c| c.starts_with(SESSION_COOKIE_PREFIX))
+            .all(|c| c.contains("Max-Age=0")),
         "a failed callback must not create a session: {:?}",
         resp.set_cookies()
     );
@@ -43,9 +46,31 @@ async fn session_status(rp: &Rp, b: &mut Browser) -> StatusCode {
     b.get(&rp.url("/auth/session")).await.status
 }
 
-#[tokio::test]
-async fn happy_path() {
-    let rp = Rp::start(Opts::default()).await;
+/// Runs each test once per storage mode, as `<name>::store` and
+/// `<name>::cookie`, so a failure names the mode.
+macro_rules! both_modes {
+    ($(async fn $name:ident($mode:ident) $body:block)*) => {$(
+        mod $name {
+            use super::*;
+
+            async fn run($mode: Mode) $body
+
+            #[tokio::test]
+            async fn store() {
+                run(Mode::Store).await
+            }
+
+            #[tokio::test]
+            async fn cookie() {
+                run(Mode::Cookie).await
+            }
+        }
+    )*};
+}
+
+both_modes! {
+async fn happy_path(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
     let mut b = Browser::new();
 
     let login = b.get(&rp.login_url(Some("/dashboard"))).await;
@@ -64,7 +89,17 @@ async fn happy_path() {
 
     let login_cookie_name = login_cookie_name(&q["state"]);
     let login_cookie = login.set_cookie(&login_cookie_name).expect("login cookie");
-    assert!(login_cookie.starts_with(&format!("{login_cookie_name}={}", q["state"])));
+    match mode {
+        Mode::Store => assert!(
+            login_cookie.starts_with(&format!("{login_cookie_name}={}", q["state"])),
+            "{login_cookie}"
+        ),
+        Mode::Cookie => assert!(
+            login_cookie.starts_with(&format!("{login_cookie_name}="))
+                && !login_cookie.contains(&q["state"]),
+            "the login cookie is sealed, not the bare state: {login_cookie}"
+        ),
+    }
     assert!(login_cookie.contains("Max-Age=600"), "{login_cookie}");
     assert_cookie_attrs(&login_cookie);
 
@@ -73,7 +108,9 @@ async fn happy_path() {
     let callback = b.get(&callback_url).await;
     assert_eq!(callback.status, StatusCode::SEE_OTHER);
     assert_eq!(callback.location(), "/dashboard");
-    let session_cookie = callback.set_cookie(SESSION_COOKIE).expect("session cookie");
+    let session_cookie = callback
+        .set_cookie(mode.session_cookie())
+        .expect("session cookie");
     assert_cookie_attrs(&session_cookie);
     assert!(
         callback
@@ -109,11 +146,10 @@ async fn happy_path() {
     assert_eq!(tokens[0].form["grant_type"], "authorization_code");
 }
 
-#[tokio::test]
-async fn client_secret_post_sends_credentials_in_the_body() {
+async fn client_secret_post_sends_credentials_in_the_body(mode) {
     let rp = Rp::start(Opts {
         client_auth: ClientAuth::Post,
-        ..Opts::default()
+        ..Opts::mode(mode)
     })
     .await;
     let mut b = Browser::new();
@@ -128,9 +164,8 @@ async fn client_secret_post_sends_credentials_in_the_body() {
     assert_eq!(session_status(&rp, &mut b).await, StatusCode::OK);
 }
 
-#[tokio::test]
-async fn callback_without_login_cookie_is_rejected() {
-    let rp = Rp::start(Opts::default()).await;
+async fn callback_without_login_cookie_is_rejected(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
     let mut victim = Browser::new();
     let (_, callback_url) = rp.begin(&mut victim, None).await;
 
@@ -147,12 +182,11 @@ async fn callback_without_login_cookie_is_rejected() {
     );
 }
 
-#[tokio::test]
-async fn state_in_query_must_match_login_cookie() {
+async fn state_in_query_must_match_login_cookie(mode) {
     // Login CSRF: the attacker finishes the authorize step in their own
     // browser and hands the callback URL (a valid code and a valid pending
     // state) to the victim, whose browser holds a different login cookie.
-    let rp = Rp::start(Opts::default()).await;
+    let rp = Rp::start(Opts::mode(mode)).await;
     let mut victim = Browser::new();
     let (victim_login, _) = rp.begin(&mut victim, None).await;
     let mut attacker = Browser::new();
@@ -180,9 +214,8 @@ async fn state_in_query_must_match_login_cookie() {
     );
 }
 
-#[tokio::test]
-async fn two_logins_in_one_browser_both_complete() {
-    let rp = Rp::start(Opts::default()).await;
+async fn two_logins_in_one_browser_both_complete(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
     let mut b = Browser::new();
     let (_, first) = rp.begin(&mut b, Some("/one")).await;
     let (_, second) = rp.begin(&mut b, Some("/two")).await;
@@ -196,9 +229,8 @@ async fn two_logins_in_one_browser_both_complete() {
     assert_eq!(session_status(&rp, &mut b).await, StatusCode::OK);
 }
 
-#[tokio::test]
-async fn finishing_one_login_clears_only_its_own_cookie() {
-    let rp = Rp::start(Opts::default()).await;
+async fn finishing_one_login_clears_only_its_own_cookie(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
     let mut b = Browser::new();
     let (first_login, first) = rp.begin(&mut b, None).await;
     let (second_login, _) = rp.begin(&mut b, None).await;
@@ -209,6 +241,208 @@ async fn finishing_one_login_clears_only_its_own_cookie() {
     assert!(resp.set_cookie(&first_name).unwrap().contains("Max-Age=0"));
     assert!(resp.set_cookie(&second_name).is_none());
     assert!(b.cookie(&rp.base, &second_name).is_some());
+}
+
+async fn iss_mismatch_is_rejected(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    rp.op.set(|b| b.iss_param = IssParam::Wrong);
+    let mut b = Browser::new();
+    let resp = rp.login(&mut b, None).await;
+    assert_generic_400(&resp);
+    assert!(
+        rp.op.token_requests().is_empty(),
+        "rejected before the code exchange"
+    );
+}
+
+async fn missing_iss_is_rejected_when_the_op_advertises_support(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    rp.op.set(|b| b.iss_param = IssParam::Omit);
+    let mut b = Browser::new();
+    assert_generic_400(&rp.login(&mut b, None).await);
+}
+
+async fn missing_iss_is_accepted_when_the_op_does_not_advertise_support(mode) {
+    let rp = Rp::start(Opts {
+        advertise_iss: false,
+        ..Opts::mode(mode)
+    })
+    .await;
+    rp.op.set(|b| b.iss_param = IssParam::Omit);
+    let mut b = Browser::new();
+    assert_eq!(rp.login(&mut b, None).await.status, StatusCode::SEE_OTHER);
+}
+
+async fn id_token_with_wrong_nonce_is_rejected(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    rp.op
+        .set(|b| b.nonce_override = Some("not-the-nonce".into()));
+    let mut b = Browser::new();
+    let resp = rp.login(&mut b, None).await;
+    assert_generic_400(&resp);
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
+}
+
+async fn error_from_the_op_is_rejected(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    rp.op.set(|b| b.error = Some("access_denied".into()));
+    let mut b = Browser::new();
+    assert_generic_400(&rp.login(&mut b, None).await);
+    assert!(rp.op.token_requests().is_empty());
+
+    // An error wins even when the OP also sends a code that would work.
+    rp.op.set(|b| b.code_with_error = true);
+    let mut b = Browser::new();
+    assert_generic_400(&rp.login(&mut b, None).await);
+    assert!(
+        rp.op.token_requests().is_empty(),
+        "the code must not be exchanged"
+    );
+}
+
+async fn return_to_outside_the_site_falls_back_to_root(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    for evil in [
+        "//evil.example",
+        "https://evil.example",
+        "/\\evil.example",
+        "dashboard",
+    ] {
+        let mut b = Browser::new();
+        let resp = rp.login(&mut b, Some(evil)).await;
+        assert_eq!(resp.status, StatusCode::SEE_OTHER, "{evil}");
+        assert_eq!(resp.location(), "/", "return_to={evil}");
+    }
+}
+
+async fn logout_ends_the_session_and_redirects_to_the_op(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    assert_eq!(rp.login(&mut b, None).await.status, StatusCode::SEE_OTHER);
+    let mut stolen = b.clone();
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::OK);
+
+    let get = b.get(&rp.url("/auth/logout")).await;
+    assert_eq!(
+        get.status,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "logout is POST only"
+    );
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::OK);
+
+    let out = b.post(&rp.url("/auth/logout")).await;
+    assert_eq!(out.status, StatusCode::SEE_OTHER);
+    assert!(
+        out.set_cookie(mode.session_cookie())
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+    let location = out.location();
+    assert!(
+        location.starts_with(&format!("{}/logout?", rp.op.issuer)),
+        "{location}"
+    );
+    let q = query(&location);
+    assert_eq!(q["id_token_hint"], rp.op.last_id_token());
+    assert_eq!(q["client_id"], CLIENT_ID);
+    assert_eq!(q["post_logout_redirect_uri"], rp.url("/"));
+
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
+    match mode {
+        Mode::Store => assert_eq!(
+            session_status(&rp, &mut stolen).await,
+            StatusCode::UNAUTHORIZED,
+            "the session is gone server-side, not just in the browser"
+        ),
+        // Nothing server-side to delete: a copied cookie lives to its expiry.
+        Mode::Cookie => assert_eq!(session_status(&rp, &mut stolen).await, StatusCode::OK),
+    }
+}
+
+async fn login_survives_key_rotation(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    assert_eq!(rp.op.jwks_hits(), 1, "discovery fetched the JWKS");
+    rp.op.set(|b| {
+        b.signing_key = 1;
+        b.jwks_keys = vec![1];
+    });
+    let mut b = Browser::new();
+    assert_eq!(rp.login(&mut b, None).await.status, StatusCode::SEE_OTHER);
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::OK);
+    assert_eq!(rp.op.jwks_hits(), 2, "refetched once");
+}
+
+async fn expired_session_is_rejected(mode) {
+    let rp = Rp::start(Opts {
+        session_ttl: Duration::from_millis(600),
+        ..Opts::mode(mode)
+    })
+    .await;
+    let mut b = Browser::new();
+    assert_eq!(rp.login(&mut b, None).await.status, StatusCode::SEE_OTHER);
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(b.get(&rp.url("/me")).await.status, StatusCode::UNAUTHORIZED);
+}
+
+async fn expired_login_is_rejected(mode) {
+    let rp = Rp::start(Opts {
+        login_ttl: Duration::from_millis(300),
+        ..Opts::mode(mode)
+    })
+    .await;
+    let mut b = Browser::new();
+    let (_, callback_url) = rp.begin(&mut b, None).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_generic_400(&b.get(&callback_url).await);
+    assert!(rp.op.token_requests().is_empty());
+}
+
+async fn auth_session_extractor_guards_app_routes(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    assert_eq!(b.get(&rp.url("/me")).await.status, StatusCode::UNAUTHORIZED);
+
+    rp.login(&mut b, None).await;
+    let me = b.get(&rp.url("/me")).await;
+    assert_eq!(me.status, StatusCode::OK);
+    assert_eq!(me.body, format!("hello {SUB}"));
+
+    b.set_cookie(&rp.base, mode.session_cookie(), "garbage");
+    assert_eq!(b.get(&rp.url("/me")).await.status, StatusCode::UNAUTHORIZED);
+}
+
+async fn malformed_callback_query_gets_the_uniform_400(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    let (_, callback_url) = rp.begin(&mut b, None).await;
+
+    let resp = b.get(&format!("{callback_url}&state=x")).await;
+    assert_generic_400(&resp);
+    assert_eq!(resp.body, "login failed");
+    assert_eq!(resp.headers["cache-control"], "no-store");
+    assert!(rp.op.token_requests().is_empty());
+}
+
+async fn malformed_login_query_falls_back_to_root(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    let login = b
+        .get(&rp.url("/auth/login?return_to=/a&return_to=/b"))
+        .await;
+    assert_eq!(login.status, StatusCode::SEE_OTHER, "body: {}", login.body);
+    let callback_url = b.get(&login.location()).await.location();
+    assert_eq!(b.get(&callback_url).await.location(), "/");
+}
+
+async fn unauthenticated_responses_are_not_cached(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    let resp = b.get(&rp.url("/auth/session")).await;
+    assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(resp.headers["cache-control"], "no-store");
+}
 }
 
 #[tokio::test]
@@ -228,213 +462,238 @@ async fn replaying_a_callback_is_rejected() {
     );
 }
 
+// Cookie mode only: the session is in the cookie itself.
+
+const CHUNK_PREFIX: &str = "__Host-bff-sess.";
+
+fn session_chunks(b: &Browser, rp: &Rp) -> Vec<(String, String)> {
+    b.cookies(&rp.base)
+        .into_iter()
+        .filter(|(name, _)| name.starts_with(CHUNK_PREFIX))
+        .collect()
+}
+
+fn cookie_opts() -> Opts {
+    Opts::mode(Mode::Cookie)
+}
+
+/// An ID token big enough that the sealed session needs several chunks.
+const BIG: usize = 6000;
+
 #[tokio::test]
-async fn iss_mismatch_is_rejected() {
-    let rp = Rp::start(Opts::default()).await;
-    rp.op.set(|b| b.iss_param = IssParam::Wrong);
+async fn cookie_mode_session_cookie_does_not_hold_the_session_in_clear() {
+    let rp = Rp::start(cookie_opts()).await;
     let mut b = Browser::new();
-    let resp = rp.login(&mut b, None).await;
-    assert_generic_400(&resp);
+    let callback = rp.login(&mut b, None).await;
+    assert_eq!(callback.status, StatusCode::SEE_OTHER);
+
+    let id_token = rp.op.last_id_token();
+    let payload = id_token.split('.').nth(1).unwrap();
+    let lines: Vec<_> = callback
+        .set_cookies()
+        .into_iter()
+        .filter(|c| c.starts_with(CHUNK_PREFIX))
+        .collect();
     assert!(
-        rp.op.token_requests().is_empty(),
-        "rejected before the code exchange"
+        !lines.is_empty(),
+        "no {CHUNK_PREFIX}N cookie in {:?}",
+        callback.set_cookies()
     );
-}
-
-#[tokio::test]
-async fn missing_iss_is_rejected_when_the_op_advertises_support() {
-    let rp = Rp::start(Opts::default()).await;
-    rp.op.set(|b| b.iss_param = IssParam::Omit);
-    let mut b = Browser::new();
-    assert_generic_400(&rp.login(&mut b, None).await);
-}
-
-#[tokio::test]
-async fn missing_iss_is_accepted_when_the_op_does_not_advertise_support() {
-    let rp = Rp::start(Opts {
-        advertise_iss: false,
-        ..Opts::default()
-    })
-    .await;
-    rp.op.set(|b| b.iss_param = IssParam::Omit);
-    let mut b = Browser::new();
-    assert_eq!(rp.login(&mut b, None).await.status, StatusCode::SEE_OTHER);
-}
-
-#[tokio::test]
-async fn id_token_with_wrong_nonce_is_rejected() {
-    let rp = Rp::start(Opts::default()).await;
-    rp.op
-        .set(|b| b.nonce_override = Some("not-the-nonce".into()));
-    let mut b = Browser::new();
-    let resp = rp.login(&mut b, None).await;
-    assert_generic_400(&resp);
-    assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn error_from_the_op_is_rejected() {
-    let rp = Rp::start(Opts::default()).await;
-    rp.op.set(|b| b.error = Some("access_denied".into()));
-    let mut b = Browser::new();
-    assert_generic_400(&rp.login(&mut b, None).await);
-    assert!(rp.op.token_requests().is_empty());
-
-    // An error wins even when the OP also sends a code that would work.
-    rp.op.set(|b| b.code_with_error = true);
-    let mut b = Browser::new();
-    assert_generic_400(&rp.login(&mut b, None).await);
-    assert!(
-        rp.op.token_requests().is_empty(),
-        "the code must not be exchanged"
-    );
-}
-
-#[tokio::test]
-async fn return_to_outside_the_site_falls_back_to_root() {
-    let rp = Rp::start(Opts::default()).await;
-    for evil in [
-        "//evil.example",
-        "https://evil.example",
-        "/\\evil.example",
-        "dashboard",
-    ] {
-        let mut b = Browser::new();
-        let resp = rp.login(&mut b, Some(evil)).await;
-        assert_eq!(resp.status, StatusCode::SEE_OTHER, "{evil}");
-        assert_eq!(resp.location(), "/", "return_to={evil}");
+    for line in &lines {
+        assert_cookie_attrs(line);
+        for secret in [
+            SUB,
+            id_token.as_str(),
+            payload,
+            "access-token-1",
+            "user@example.com",
+        ] {
+            assert!(!line.contains(secret), "{secret} is in clear in {line}");
+        }
     }
 }
 
 #[tokio::test]
-async fn logout_ends_the_session_and_redirects_to_the_op() {
-    let rp = Rp::start(Opts::default()).await;
+async fn cookie_mode_tampered_session_cookie_is_rejected() {
+    let rp = Rp::start(cookie_opts()).await;
     let mut b = Browser::new();
-    assert_eq!(rp.login(&mut b, None).await.status, StatusCode::SEE_OTHER);
-    let mut stolen = b.clone();
+    rp.login(&mut b, None).await;
     assert_eq!(session_status(&rp, &mut b).await, StatusCode::OK);
 
-    let get = b.get(&rp.url("/auth/logout")).await;
-    assert_eq!(
-        get.status,
-        StatusCode::METHOD_NOT_ALLOWED,
-        "logout is POST only"
-    );
+    let chunks = session_chunks(&b, &rp);
+    assert!(!chunks.is_empty(), "no {CHUNK_PREFIX}N cookie after login");
+    let (name, value) = chunks[0].clone();
+    let middle = value.len() / 2;
+    let flipped = if value.as_bytes()[middle] == b'A' {
+        "B"
+    } else {
+        "A"
+    };
+    let tampered = format!("{}{flipped}{}", &value[..middle], &value[middle + 1..]);
+    b.set_cookie(&rp.base, &name, &tampered);
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(b.get(&rp.url("/me")).await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn cookie_mode_login_cookie_pasted_as_the_session_is_rejected() {
+    let rp = Rp::start(cookie_opts()).await;
+    let mut b = Browser::new();
+    rp.login(&mut b, None).await;
     assert_eq!(session_status(&rp, &mut b).await, StatusCode::OK);
+
+    // A second login in flight leaves a sealed login cookie in the browser.
+    let (login, _) = rp.begin(&mut b, None).await;
+    let name = login_cookie_name(&query(&login.location())["state"]);
+    let login_value = b.cookie(&rp.base, &name).expect("login cookie");
+    b.set_cookie(&rp.base, &format!("{CHUNK_PREFIX}0"), &login_value);
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn cookie_mode_key_rotation_keeps_old_cookies_until_the_old_key_is_dropped() {
+    let rp_a = Rp::start(cookie_opts()).await;
+    let mut b = Browser::new();
+    rp_a.login(&mut b, None).await;
+    let cookies = session_chunks(&b, &rp_a);
+    assert!(!cookies.is_empty(), "no {CHUNK_PREFIX}N cookie after login");
+
+    let carry = |to: &Rp| {
+        let mut moved = Browser::new();
+        for (name, value) in &cookies {
+            moved.set_cookie(&to.base, name, value);
+        }
+        moved
+    };
+
+    let rotated = Opts {
+        keys: Some(CookieKeys::new(KEY_B, [KEY_A])),
+        ..cookie_opts()
+    };
+    let rp_ba = Rp::start_on(rp_a.op.clone(), rotated).await;
+    assert_eq!(
+        session_status(&rp_ba, &mut carry(&rp_ba)).await,
+        StatusCode::OK,
+        "the old cookie opens with the previous key"
+    );
+
+    let only_b = Opts {
+        keys: Some(CookieKeys::new(KEY_B, [])),
+        ..cookie_opts()
+    };
+    let rp_b = Rp::start_on(rp_a.op.clone(), only_b).await;
+    assert_eq!(
+        session_status(&rp_b, &mut carry(&rp_b)).await,
+        StatusCode::UNAUTHORIZED,
+        "once the old key is dropped, the old cookie is refused"
+    );
+
+    // A login on the rotated RP seals with the new key alone.
+    let mut fresh = Browser::new();
+    rp_ba.login(&mut fresh, None).await;
+    let fresh_cookies = session_chunks(&fresh, &rp_ba);
+    let mut moved = Browser::new();
+    for (name, value) in &fresh_cookies {
+        moved.set_cookie(&rp_b.base, name, value);
+    }
+    assert_eq!(session_status(&rp_b, &mut moved).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn cookie_mode_big_session_is_chunked_and_a_smaller_one_drops_the_stale_chunks() {
+    let rp = Rp::start(cookie_opts()).await;
+    rp.op.set(|b| b.id_token_padding = BIG);
+    let mut b = Browser::new();
+    assert_eq!(rp.login(&mut b, None).await.status, StatusCode::SEE_OTHER);
+
+    let chunks = session_chunks(&b, &rp);
+    assert!(
+        chunks.len() >= 2,
+        "expected several chunks, got {}",
+        chunks.len()
+    );
+    for (name, value) in &chunks {
+        assert!(value.len() <= 3800, "{name} is {} bytes", value.len());
+    }
+    let session = b.get(&rp.url("/auth/session")).await;
+    assert_eq!(session.status, StatusCode::OK);
+    assert_eq!(session.json()["sub"], SUB);
+
+    // The next login is small: its one chunk replaces the first, and the
+    // browser is told to drop the rest.
+    rp.op.set(|b| b.id_token_padding = 0);
+    let callback = rp.login(&mut b, None).await;
+    assert_eq!(callback.status, StatusCode::SEE_OTHER);
+    for (name, _) in chunks.iter().skip(1) {
+        assert!(
+            callback
+                .set_cookie(name)
+                .is_some_and(|c| c.contains("Max-Age=0")),
+            "{name} was not removed: {:?}",
+            callback.set_cookies()
+        );
+    }
+    let left: Vec<_> = session_chunks(&b, &rp)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(left, [format!("{CHUNK_PREFIX}0")]);
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn cookie_mode_a_missing_chunk_is_not_a_session() {
+    let rp = Rp::start(cookie_opts()).await;
+    rp.op.set(|b| b.id_token_padding = BIG);
+    let mut b = Browser::new();
+    rp.login(&mut b, None).await;
+    assert!(session_chunks(&b, &rp).len() >= 3);
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::OK);
+
+    b.jar
+        .values_mut()
+        .for_each(|jar| drop(jar.remove(&format!("{CHUNK_PREFIX}1"))));
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn cookie_mode_logout_clears_every_chunk_and_sends_the_id_token_hint() {
+    let rp = Rp::start(cookie_opts()).await;
+    rp.op.set(|b| b.id_token_padding = BIG);
+    let mut b = Browser::new();
+    rp.login(&mut b, None).await;
+    let chunks = session_chunks(&b, &rp);
+    assert!(chunks.len() >= 2, "expected several chunks");
 
     let out = b.post(&rp.url("/auth/logout")).await;
     assert_eq!(out.status, StatusCode::SEE_OTHER);
-    assert!(
-        out.set_cookie(SESSION_COOKIE)
-            .unwrap()
-            .contains("Max-Age=0")
-    );
-    let location = out.location();
-    assert!(
-        location.starts_with(&format!("{}/logout?", rp.op.issuer)),
-        "{location}"
-    );
-    let q = query(&location);
-    assert_eq!(q["id_token_hint"], rp.op.last_id_token());
-    assert_eq!(q["client_id"], CLIENT_ID);
-    assert_eq!(q["post_logout_redirect_uri"], rp.url("/"));
-
-    assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
+    for (name, _) in &chunks {
+        assert!(
+            out.set_cookie(name)
+                .is_some_and(|c| c.contains("Max-Age=0")),
+            "{name} was not removed: {:?}",
+            out.set_cookies()
+        );
+    }
     assert_eq!(
-        session_status(&rp, &mut stolen).await,
-        StatusCode::UNAUTHORIZED,
-        "the session is gone server-side, not just in the browser"
+        query(&out.location())["id_token_hint"],
+        rp.op.last_id_token()
     );
-}
-
-#[tokio::test]
-async fn login_survives_key_rotation() {
-    let rp = Rp::start(Opts::default()).await;
-    assert_eq!(rp.op.jwks_hits(), 1, "discovery fetched the JWKS");
-    rp.op.set(|b| {
-        b.signing_key = 1;
-        b.jwks_keys = vec![1];
-    });
-    let mut b = Browser::new();
-    assert_eq!(rp.login(&mut b, None).await.status, StatusCode::SEE_OTHER);
-    assert_eq!(session_status(&rp, &mut b).await, StatusCode::OK);
-    assert_eq!(rp.op.jwks_hits(), 2, "refetched once");
-}
-
-#[tokio::test]
-async fn expired_session_is_rejected() {
-    let rp = Rp::start(Opts {
-        session_ttl: Duration::from_millis(600),
-        ..Opts::default()
-    })
-    .await;
-    let mut b = Browser::new();
-    assert_eq!(rp.login(&mut b, None).await.status, StatusCode::SEE_OTHER);
-    assert_eq!(session_status(&rp, &mut b).await, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(session_chunks(&b, &rp).is_empty());
     assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
-    assert_eq!(b.get(&rp.url("/me")).await.status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
-async fn expired_login_is_rejected() {
-    let rp = Rp::start(Opts {
-        login_ttl: Duration::from_millis(300),
-        ..Opts::default()
-    })
-    .await;
+async fn cookie_mode_a_callback_cannot_be_replayed_once_the_login_cookie_is_gone() {
+    let rp = Rp::start(cookie_opts()).await;
     let mut b = Browser::new();
     let (_, callback_url) = rp.begin(&mut b, None).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    assert_eq!(b.get(&callback_url).await.status, StatusCode::SEE_OTHER);
     assert_generic_400(&b.get(&callback_url).await);
-    assert!(rp.op.token_requests().is_empty());
-}
-
-#[tokio::test]
-async fn auth_session_extractor_guards_app_routes() {
-    let rp = Rp::start(Opts::default()).await;
-    let mut b = Browser::new();
-    assert_eq!(b.get(&rp.url("/me")).await.status, StatusCode::UNAUTHORIZED);
-
-    rp.login(&mut b, None).await;
-    let me = b.get(&rp.url("/me")).await;
-    assert_eq!(me.status, StatusCode::OK);
-    assert_eq!(me.body, format!("hello {SUB}"));
-
-    b.set_cookie(&rp.base, SESSION_COOKIE, "garbage");
-    assert_eq!(b.get(&rp.url("/me")).await.status, StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn malformed_callback_query_gets_the_uniform_400() {
-    let rp = Rp::start(Opts::default()).await;
-    let mut b = Browser::new();
-    let (_, callback_url) = rp.begin(&mut b, None).await;
-
-    let resp = b.get(&format!("{callback_url}&state=x")).await;
-    assert_generic_400(&resp);
-    assert_eq!(resp.body, "login failed");
-    assert_eq!(resp.headers["cache-control"], "no-store");
-    assert!(rp.op.token_requests().is_empty());
-}
-
-#[tokio::test]
-async fn malformed_login_query_falls_back_to_root() {
-    let rp = Rp::start(Opts::default()).await;
-    let mut b = Browser::new();
-    let login = b
-        .get(&rp.url("/auth/login?return_to=/a&return_to=/b"))
-        .await;
-    assert_eq!(login.status, StatusCode::SEE_OTHER, "body: {}", login.body);
-    let callback_url = b.get(&login.location()).await.location();
-    assert_eq!(b.get(&callback_url).await.location(), "/");
-}
-
-#[tokio::test]
-async fn unauthenticated_responses_are_not_cached() {
-    let rp = Rp::start(Opts::default()).await;
-    let mut b = Browser::new();
-    let resp = b.get(&rp.url("/auth/session")).await;
-    assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(resp.headers["cache-control"], "no-store");
+    assert_eq!(
+        rp.op.token_requests().len(),
+        1,
+        "the code is exchanged once"
+    );
 }

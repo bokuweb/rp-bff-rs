@@ -1,7 +1,7 @@
 //! OIDC relying party for axum, in the BFF pattern.
 //!
-//! The browser holds one `__Host-` cookie with a session id. Tokens stay in a
-//! [`SessionStore`]. Login is authorization code with `nonce` and PKCE
+//! The session lives in a [`SessionStore`] (the cookie holds only an id), or,
+//! with [`Storage::Cookie`], sealed in the cookie itself. Login is authorization code with `nonce` and PKCE
 //! (S256), and the callback checks the RFC 9207 `iss` parameter.
 //!
 //! ```no_run
@@ -23,7 +23,6 @@
 
 mod axum;
 mod config;
-#[allow(dead_code)] // wired in by the commit that implements Storage::Cookie
 mod cookie;
 mod flow;
 mod provider;
@@ -42,6 +41,7 @@ pub use provider::ProviderError;
 pub use session::{LoginState, PendingLogin, ReturnTo, Session, SessionId, UnixMillis};
 pub use store::{MemoryStore, SessionStore, StoreError};
 
+use cookie::{CookieChange, Presented, SealError, SealedLogin};
 use flow::{CallbackQuery, Rejection};
 use provider::Provider;
 
@@ -81,12 +81,21 @@ pub struct Bff {
 struct Inner {
     config: Config,
     provider: Provider,
-    store: Arc<dyn SessionStore>,
+    storage: Storage,
+}
+
+/// Why reading or writing a session failed. Never the browser's fault.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Failure {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Seal(#[from] SealError),
 }
 
 pub(crate) enum CallbackError {
     Rejected(Rejection),
-    Store(StoreError),
+    Failed(Failure),
 }
 
 impl From<Rejection> for CallbackError {
@@ -95,43 +104,51 @@ impl From<Rejection> for CallbackError {
     }
 }
 
-impl From<StoreError> for CallbackError {
-    fn from(e: StoreError) -> Self {
-        Self::Store(e)
+impl<E: Into<Failure>> From<E> for CallbackError {
+    fn from(e: E) -> Self {
+        Self::Failed(e.into())
     }
 }
 
+/// A login that has started: the `state`, and what its cookie holds.
+pub(crate) struct StartedLogin {
+    pub state: LoginState,
+    pub cookie_value: String,
+}
+
+/// A login that has finished: the cookies to change, and where to go next.
+pub(crate) struct FinishedLogin {
+    pub cookies: Vec<CookieChange>,
+    pub return_to: ReturnTo,
+}
+
 impl Bff {
-    /// Fetches the OP's discovery document and JWKS.
+    /// Fetches the OP's discovery document and JWKS. `storage` is a
+    /// [`Storage`], or anything that converts into one: an `Arc` of a
+    /// [`SessionStore`], or [`CookieKeys`].
     pub async fn discover(
         config: Config,
         storage: impl Into<Storage>,
     ) -> Result<Self, ProviderError> {
-        // Placeholder until `Storage::Cookie` is implemented: it runs on an
-        // in-memory store.
-        let store = match storage.into() {
-            Storage::Store(store) => store,
-            Storage::Cookie(_) => Arc::new(MemoryStore::new()),
-        };
         let provider = Provider::discover(&config).await?;
         Ok(Self {
             inner: Arc::new(Inner {
                 config,
                 provider,
-                store,
+                storage: storage.into(),
             }),
         })
     }
 
-    /// The authorize URL, and the `state` for the login cookie.
+    /// The authorize URL, and the `state` with the value of its login cookie.
     pub(crate) async fn start_login(
         &self,
         return_to: ReturnTo,
-    ) -> Result<(Url, LoginState), StoreError> {
+    ) -> Result<(Url, StartedLogin), Failure> {
         let Inner {
             config,
             provider,
-            store,
+            storage,
         } = &*self.inner;
         let state = LoginState::generate();
         let auth = provider.authorize(&state);
@@ -141,26 +158,58 @@ impl Bff {
             return_to,
             expires_at: UnixMillis::now().after(config.login_ttl),
         };
-        store.put_login(&state, login).await?;
-        Ok((auth.url, state))
+        let cookie_value = match storage {
+            Storage::Store(store) => {
+                store.put_login(&state, login).await?;
+                state.as_str().to_owned()
+            }
+            Storage::Cookie(keys) => {
+                let name = cookie::login_cookie_name(state.as_str())
+                    .expect("a generated state is token-shaped");
+                let state = state.as_str().to_owned();
+                cookie::seal(keys, &name, &SealedLogin { state, login })?
+            }
+        };
+        Ok((
+            auth.url,
+            StartedLogin {
+                state,
+                cookie_value,
+            },
+        ))
     }
 
-    /// Finishes a login. `previous` is the
-    /// session the browser already had; it is dropped once the new one exists.
+    /// Finishes a login. The returned cookie changes drop this login's cookie
+    /// and put the new session in place of the one the browser had.
     pub(crate) async fn finish_login(
         &self,
-        login_cookie: Option<&str>,
+        presented: &Presented,
         query: &CallbackQuery,
-        previous: Option<&SessionId>,
-    ) -> Result<(SessionId, ReturnTo), CallbackError> {
+    ) -> Result<FinishedLogin, CallbackError> {
         let Inner {
             config,
             provider,
-            store,
+            storage,
         } = &*self.inner;
 
-        let state = flow::match_state(login_cookie, query.state.as_deref())?;
-        let login = flow::accept_login(store.take_login(&state).await?, UnixMillis::now())?;
+        let login_cookie_name = query.state.as_deref().and_then(cookie::login_cookie_name);
+        let login_cookie = login_cookie_name.as_deref().and_then(|n| presented.get(n));
+        let now = UnixMillis::now();
+        let login = match storage {
+            Storage::Store(store) => {
+                let state = flow::match_state(login_cookie, query.state.as_deref())?;
+                flow::accept_login(store.take_login(&state).await?, now)?
+            }
+            Storage::Cookie(keys) => {
+                let opened = login_cookie_name
+                    .as_deref()
+                    .zip(login_cookie)
+                    .and_then(|(name, value)| cookie::open::<SealedLogin>(keys, name, value));
+                let sealed = flow::unseal_login(login_cookie, opened)?;
+                flow::match_state(Some(&sealed.state), query.state.as_deref())?;
+                flow::accept_login(Some(sealed.login), now)?
+            }
+        };
         let code = flow::check_response(query, provider.issuer(), provider.iss_param_supported())?;
 
         let tokens = provider
@@ -182,46 +231,105 @@ impl Bff {
             access_token_expires_at: tokens.access_token_expires_at,
             expires_at: UnixMillis::now().after(config.session_ttl),
         };
-        // A fresh id for every login, so an id planted before login is useless.
-        let id = SessionId::generate();
-        store.put_session(&id, session).await?;
-        if let Some(previous) = previous
-            && let Err(e) = store.delete_session(previous).await
-        {
-            warn!(error = %e, "could not delete the session replaced by a new login");
-        }
-        Ok((id, login.return_to))
+        let mut cookies = match storage {
+            Storage::Store(store) => {
+                // A fresh id for every login, so an id planted before login is useless.
+                let id = SessionId::generate();
+                store.put_session(&id, session).await?;
+                let previous = presented
+                    .get(cookie::SESSION_COOKIE)
+                    .and_then(SessionId::parse);
+                if let Some(previous) = previous
+                    && let Err(e) = store.delete_session(&previous).await
+                {
+                    warn!(error = %e, "could not delete the session replaced by a new login");
+                }
+                vec![CookieChange::Set {
+                    name: cookie::SESSION_COOKIE.to_owned(),
+                    value: id.as_str().to_owned(),
+                }]
+            }
+            Storage::Cookie(keys) => {
+                let sealed = cookie::seal(keys, cookie::SESSION_AAD, &session)?;
+                cookie::set_session(&sealed, presented)?
+            }
+        };
+        // Only this login's cookie goes; other logins in flight keep theirs.
+        cookies.extend(login_cookie_name.map(CookieChange::Remove));
+        Ok(FinishedLogin {
+            cookies,
+            return_to: login.return_to,
+        })
     }
 
     pub(crate) fn login_ttl(&self) -> std::time::Duration {
         self.inner.config.login_ttl
     }
 
-    /// The session behind `id`, if it exists and has not expired.
-    pub(crate) async fn session(&self, id: &SessionId) -> Result<Option<Session>, StoreError> {
-        let stored = self.inner.store.get_session(id).await?;
-        let live = flow::live_session(stored.clone(), UnixMillis::now());
-        if stored.is_some()
-            && live.is_none()
-            && let Err(e) = self.inner.store.delete_session(id).await
-        {
-            warn!(error = %e, "could not delete an expired session");
+    /// The session the browser's cookies hold, if there is one and it has not
+    /// expired.
+    pub(crate) async fn session(&self, presented: &Presented) -> Result<Option<Session>, Failure> {
+        match &self.inner.storage {
+            Storage::Store(store) => {
+                let Some(id) = presented
+                    .get(cookie::SESSION_COOKIE)
+                    .and_then(SessionId::parse)
+                else {
+                    return Ok(None);
+                };
+                let stored = store.get_session(&id).await?;
+                let live = flow::live_session(stored.clone(), UnixMillis::now());
+                if stored.is_some()
+                    && live.is_none()
+                    && let Err(e) = store.delete_session(&id).await
+                {
+                    warn!(error = %e, "could not delete an expired session");
+                }
+                Ok(live)
+            }
+            Storage::Cookie(keys) => {
+                let opened = cookie::join_session(presented)
+                    .and_then(|sealed| cookie::open(keys, cookie::SESSION_AAD, &sealed));
+                Ok(flow::live_session(opened, UnixMillis::now()))
+            }
         }
-        Ok(live)
     }
 
-    /// Deletes the session and returns where to send the browser next.
-    pub(crate) async fn logout(&self, id: Option<&SessionId>) -> Result<String, StoreError> {
+    /// The cookie changes that end the session in the browser.
+    pub(crate) fn logout_cookies(&self, presented: &Presented) -> Vec<CookieChange> {
+        match &self.inner.storage {
+            Storage::Store(_) => vec![CookieChange::Remove(cookie::SESSION_COOKIE.to_owned())],
+            Storage::Cookie(_) => cookie::clear_session(presented),
+        }
+    }
+
+    /// Deletes the session (in store mode) and returns where to send the
+    /// browser next.
+    pub(crate) async fn logout(&self, presented: &Presented) -> Result<String, Failure> {
         let Inner {
             config,
             provider,
-            store,
+            storage,
         } = &*self.inner;
-        let mut id_token_hint = None;
-        if let Some(id) = id {
-            id_token_hint = store.get_session(id).await?.map(|s| s.id_token);
-            store.delete_session(id).await?;
-        }
+        let id_token_hint = match storage {
+            Storage::Store(store) => {
+                let id = presented
+                    .get(cookie::SESSION_COOKIE)
+                    .and_then(SessionId::parse);
+                match id {
+                    Some(id) => {
+                        let hint = store.get_session(&id).await?.map(|s| s.id_token);
+                        store.delete_session(&id).await?;
+                        hint
+                    }
+                    None => None,
+                }
+            }
+            // Expired or not, the hint is still the token the OP issued.
+            Storage::Cookie(keys) => cookie::join_session(presented)
+                .and_then(|sealed| cookie::open::<Session>(keys, cookie::SESSION_AAD, &sealed))
+                .map(|s| s.id_token),
+        };
         let post_logout = config.post_logout_redirect_uri.as_ref();
         let Some(endpoint) = provider.end_session_endpoint() else {
             return Ok(post_logout.map_or_else(|| "/".to_owned(), Url::to_string));

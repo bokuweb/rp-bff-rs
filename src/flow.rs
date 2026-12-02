@@ -21,6 +21,7 @@ pub struct CallbackQuery {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Rejection {
     NoLoginCookie,
+    UnreadableLoginCookie,
     NoState,
     StateMismatch,
     UnknownLogin,
@@ -37,6 +38,9 @@ impl fmt::Display for Rejection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoLoginCookie => f.write_str("no login cookie"),
+            Self::UnreadableLoginCookie => f.write_str(
+                "the login cookie does not open (tampered, copied, or sealed with a retired key)",
+            ),
             Self::NoState => f.write_str("no state in the response"),
             Self::StateMismatch => f.write_str("state does not match the login cookie"),
             Self::UnknownLogin => {
@@ -62,6 +66,15 @@ pub fn match_state(cookie: Option<&str>, query: Option<&str>) -> Result<LoginSta
         return Err(Rejection::StateMismatch);
     }
     LoginState::parse(query).ok_or(Rejection::StateMismatch)
+}
+
+/// Cookie mode: the login cookie must be there and must have opened.
+pub fn unseal_login<T>(cookie: Option<&str>, opened: Option<T>) -> Result<T, Rejection> {
+    match (cookie, opened) {
+        (None, _) => Err(Rejection::NoLoginCookie),
+        (Some(_), None) => Err(Rejection::UnreadableLoginCookie),
+        (Some(_), Some(opened)) => Ok(opened),
+    }
 }
 
 /// What `take_login` returned must exist and still be within its TTL.

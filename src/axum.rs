@@ -16,23 +16,24 @@ use tracing::{error, warn};
 use crate::{
     Bff, CallbackError,
     config::{LOGIN_PATH, LOGOUT_PATH, SESSION_PATH},
+    cookie::{CookieChange, Presented, login_cookie_name},
     flow::CallbackQuery,
-    session::{ReturnTo, Session, SessionId},
+    session::{ReturnTo, Session},
 };
 
-const SESSION_COOKIE: &str = "__Host-bff-session";
-const LOGIN_COOKIE_PREFIX: &str = "__Host-bff-login-";
-const LOGIN_COOKIE_ID_LEN: usize = 8;
+fn presented(jar: &CookieJar) -> Presented {
+    Presented::new(
+        jar.iter()
+            .map(|c| (c.name().to_owned(), c.value().to_owned())),
+    )
+}
 
-/// One cookie per login, so a second login in the same browser does not
-/// overwrite the first. `state` is only the cookie name's suffix; the cookie
-/// holds the whole value. Returns `None` for anything that is not a state-like
-/// string, so junk in the query never becomes a cookie name.
-fn login_cookie_name(state: &str) -> Option<String> {
-    let id = state.get(..LOGIN_COOKIE_ID_LEN)?;
-    id.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        .then(|| format!("{LOGIN_COOKIE_PREFIX}{id}"))
+/// The jar after the changes. A removal sends `Max-Age=0` for that name.
+fn apply(jar: CookieJar, changes: Vec<CookieChange>) -> CookieJar {
+    changes.into_iter().fold(jar, |jar, change| match change {
+        CookieChange::Set { name, value } => jar.add(cookie(name, value)),
+        CookieChange::Remove(name) => jar.remove(cookie(name, "")),
+    })
 }
 
 impl Bff {
@@ -88,11 +89,8 @@ where
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let bff = Bff::from_ref(state);
-        let id = CookieJar::from_headers(&parts.headers)
-            .get(SESSION_COOKIE)
-            .and_then(|c| SessionId::parse(c.value()))
-            .ok_or(AuthRejection::Unauthenticated)?;
-        match bff.session(&id).await {
+        let jar = CookieJar::from_headers(&parts.headers);
+        match bff.session(&presented(&jar)).await {
             Ok(Some(session)) => Ok(AuthSession { session }),
             Ok(None) => Err(AuthRejection::Unauthenticated),
             Err(e) => {
@@ -112,9 +110,9 @@ fn cookie(name: impl Into<String>, value: impl Into<String>) -> Cookie<'static> 
         .build()
 }
 
-fn login_cookie(state: &str, ttl: Duration) -> Cookie<'static> {
+fn login_cookie(state: &str, value: String, ttl: Duration) -> Cookie<'static> {
     let name = login_cookie_name(state).expect("a generated state is token-shaped");
-    let mut cookie = cookie(name, state);
+    let mut cookie = cookie(name, value);
     cookie.set_max_age(time::Duration::seconds(
         i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX),
     ));
@@ -144,9 +142,13 @@ async fn login(
         .and_then(|Query(q)| q.return_to)
         .map_or_else(ReturnTo::root, |r| ReturnTo::parse(&r));
     match bff.start_login(return_to).await {
-        Ok((url, state)) => no_store(
+        Ok((url, started)) => no_store(
             (
-                jar.add(login_cookie(state.as_str(), bff.login_ttl())),
+                jar.add(login_cookie(
+                    started.state.as_str(),
+                    started.cookie_value,
+                    bff.login_ttl(),
+                )),
                 Redirect::to(url.as_str()),
             )
                 .into_response(),
@@ -168,32 +170,19 @@ async fn callback(
         warn!("login callback rejected: the query string did not parse");
         return no_store((StatusCode::BAD_REQUEST, "login failed").into_response());
     };
-    let login_cookie_name = query.state.as_deref().and_then(login_cookie_name);
-    let login_cookie = login_cookie_name
-        .as_deref()
-        .and_then(|name| jar.get(name))
-        .map(|c| c.value().to_owned());
-    let previous = jar
-        .get(SESSION_COOKIE)
-        .and_then(|c| SessionId::parse(c.value()));
-    match bff
-        .finish_login(login_cookie.as_deref(), &query, previous.as_ref())
-        .await
-    {
-        Ok((id, return_to)) => {
-            let jar = jar.add(cookie(SESSION_COOKIE, id.as_str()));
-            // Only this login's cookie goes; other logins in flight keep theirs.
-            let jar = match login_cookie_name {
-                Some(name) => jar.remove(cookie(name, "")),
-                None => jar,
-            };
-            no_store((jar, Redirect::to(return_to.as_str())).into_response())
-        }
+    match bff.finish_login(&presented(&jar), &query).await {
+        Ok(done) => no_store(
+            (
+                apply(jar, done.cookies),
+                Redirect::to(done.return_to.as_str()),
+            )
+                .into_response(),
+        ),
         Err(CallbackError::Rejected(reason)) => {
             warn!(%reason, "login callback rejected");
             no_store((StatusCode::BAD_REQUEST, "login failed").into_response())
         }
-        Err(CallbackError::Store(e)) => {
+        Err(CallbackError::Failed(e)) => {
             error!(error = %e, "finishing a login failed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
@@ -201,11 +190,9 @@ async fn callback(
 }
 
 async fn logout(State(bff): State<Bff>, jar: CookieJar) -> Response {
-    let id = jar
-        .get(SESSION_COOKIE)
-        .and_then(|c| SessionId::parse(c.value()));
-    let jar = jar.remove(cookie(SESSION_COOKIE, ""));
-    match bff.logout(id.as_ref()).await {
+    let presented = presented(&jar);
+    let jar = apply(jar, bff.logout_cookies(&presented));
+    match bff.logout(&presented).await {
         Ok(target) => no_store((jar, Redirect::to(&target)).into_response()),
         Err(e) => {
             error!(error = %e, "logout failed");

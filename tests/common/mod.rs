@@ -19,7 +19,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use rp_bff::{AuthSession, Bff, ClientAuth, Config, MemoryStore};
+use rp_bff::{AuthSession, Bff, ClientAuth, Config, CookieKeys, MemoryStore, Storage};
 use rsa::{RsaPrivateKey, pkcs8::DecodePrivateKey, traits::PublicKeyParts};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -74,6 +74,8 @@ pub struct Behavior {
     pub signing_key: usize,
     /// Indexes of the keys the JWKS endpoint serves.
     pub jwks_keys: Vec<usize>,
+    /// Add a claim this many bytes long to the ID token, to make it big.
+    pub id_token_padding: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +130,7 @@ impl FakeOp {
                 nonce_override: None,
                 signing_key: 0,
                 jwks_keys: vec![0],
+                id_token_padding: 0,
             }),
             authorize_requests: Mutex::default(),
             token_requests: Mutex::default(),
@@ -312,7 +315,7 @@ async fn token(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let claims = json!({
+    let mut claims = json!({
         "iss": op.issuer,
         "sub": SUB,
         "aud": CLIENT_ID,
@@ -321,6 +324,10 @@ async fn token(
         "nonce": behavior.nonce_override.clone().unwrap_or(entry.nonce),
         "email": "user@example.com",
     });
+    if behavior.id_token_padding > 0 {
+        // Only the size matters: cookies are not compressed.
+        claims["pad"] = "x".repeat(behavior.id_token_padding).into();
+    }
     let id_token = jsonwebtoken::encode(&header, &claims, &key.encoding).unwrap();
     op.issued_id_tokens.lock().unwrap().push(id_token.clone());
     Json(json!({
@@ -398,6 +405,17 @@ impl Browser {
         self.jar.get(&authority(url))?.get(name).cloned()
     }
 
+    /// Every cookie the browser holds for `url`, sorted by name.
+    pub fn cookies(&self, url: &str) -> Vec<(String, String)> {
+        let mut all: Vec<_> = self
+            .jar
+            .get(&authority(url))
+            .map(|c| c.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        all.sort();
+        all
+    }
+
     pub fn set_cookie(&mut self, url: &str, name: &str, value: &str) {
         self.jar
             .entry(authority(url))
@@ -446,8 +464,31 @@ fn authority(url: &str) -> String {
     )
 }
 
+/// Where the RP keeps the session. The store-agnostic tests run in both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Store,
+    Cookie,
+}
+
+pub const KEY_A: [u8; 32] = [0xa1; 32];
+pub const KEY_B: [u8; 32] = [0xb2; 32];
+
+impl Mode {
+    /// The cookie the session is in (the first chunk, in cookie mode).
+    pub fn session_cookie(self) -> &'static str {
+        match self {
+            Mode::Store => "__Host-bff-session",
+            Mode::Cookie => "__Host-bff-sess.0",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Opts {
+    pub mode: Mode,
+    /// Cookie mode only; `KEY_A` alone when `None`.
+    pub keys: Option<CookieKeys>,
     pub client_auth: ClientAuth,
     pub advertise_iss: bool,
     pub login_ttl: Duration,
@@ -457,6 +498,8 @@ pub struct Opts {
 impl Default for Opts {
     fn default() -> Self {
         Self {
+            mode: Mode::Store,
+            keys: None,
             client_auth: ClientAuth::Basic,
             advertise_iss: true,
             login_ttl: Duration::from_secs(600),
@@ -465,14 +508,29 @@ impl Default for Opts {
     }
 }
 
+impl Opts {
+    pub fn mode(mode: Mode) -> Self {
+        Self {
+            mode,
+            ..Self::default()
+        }
+    }
+}
+
 pub struct Rp {
     pub base: String,
     pub op: FakeOp,
+    pub mode: Mode,
 }
 
 impl Rp {
     pub async fn start(opts: Opts) -> Self {
         let op = FakeOp::start(opts.client_auth, opts.advertise_iss).await;
+        Self::start_on(op, opts).await
+    }
+
+    /// A new RP in front of an OP that is already running.
+    pub async fn start_on(op: FakeOp, opts: Opts) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let config = Config::new(
@@ -487,7 +545,13 @@ impl Rp {
         .session_ttl(opts.session_ttl)
         .post_logout_redirect_uri(&format!("{base}/"))
         .unwrap();
-        let bff = Bff::discover(config, Arc::new(MemoryStore::new()))
+        let storage = match opts.mode {
+            Mode::Store => Storage::from(Arc::new(MemoryStore::new())),
+            Mode::Cookie => {
+                Storage::Cookie(opts.keys.unwrap_or_else(|| CookieKeys::new(KEY_A, [])))
+            }
+        };
+        let bff = Bff::discover(config, storage)
             .await
             .expect("discovery against the fake OP");
         let state = AppState {
@@ -499,7 +563,11 @@ impl Rp {
             .merge(bff.router())
             .with_state(state);
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        Self { base, op }
+        Self {
+            base,
+            op,
+            mode: opts.mode,
+        }
     }
 
     pub fn url(&self, path: &str) -> String {

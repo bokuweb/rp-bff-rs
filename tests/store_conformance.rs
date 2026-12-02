@@ -147,16 +147,22 @@ async fn memory_store_conforms() {
 
 #[cfg(feature = "dynamodb")]
 mod dynamodb {
-    use aws_sdk_dynamodb::{Client, config::Credentials};
+    use aws_sdk_dynamodb::{
+        Client,
+        config::Credentials,
+        types::{
+            AttributeDefinition, BillingMode, KeySchemaElement, KeyType, ScalarAttributeType,
+            TimeToLiveStatus,
+        },
+    };
     use rp_bff::DynamoStore;
 
     use super::*;
 
-    #[tokio::test]
-    async fn dynamo_store_conforms() {
+    async fn client() -> Option<Client> {
         let Ok(endpoint) = std::env::var("RP_BFF_TEST_DYNAMODB_ENDPOINT") else {
             eprintln!("skip: RP_BFF_TEST_DYNAMODB_ENDPOINT is not set");
-            return;
+            return None;
         };
         let aws = aws_config::defaults(aws_config::BehaviorVersion::latest())
             .endpoint_url(endpoint)
@@ -164,7 +170,36 @@ mod dynamodb {
             .credentials_provider(Credentials::new("x", "x", None, None, "test"))
             .load()
             .await;
-        let client = Client::new(&aws);
+        Some(Client::new(&aws))
+    }
+
+    async fn delete_table(client: &Client, table: &str) {
+        client
+            .delete_table()
+            .table_name(table)
+            .send()
+            .await
+            .unwrap();
+    }
+
+    async fn ttl_attribute(client: &Client, table: &str) -> Option<String> {
+        let out = client
+            .describe_time_to_live()
+            .table_name(table)
+            .send()
+            .await
+            .unwrap();
+        let ttl = out.time_to_live_description()?;
+        matches!(
+            ttl.time_to_live_status(),
+            Some(TimeToLiveStatus::Enabled | TimeToLiveStatus::Enabling)
+        )
+        .then(|| ttl.attribute_name().unwrap_or_default().to_owned())
+    }
+
+    #[tokio::test]
+    async fn dynamo_store_conforms() {
+        let Some(client) = client().await else { return };
         let table = fresh_table("rp_bff_test");
         let store = DynamoStore::new(client.clone(), &table);
         store.create_table_if_missing().await.unwrap();
@@ -173,12 +208,63 @@ mod dynamodb {
 
         conformance(Arc::new(store)).await;
 
+        delete_table(&client, &table).await;
+    }
+
+    #[tokio::test]
+    async fn instances_creating_the_table_together_all_succeed_with_ttl_on() {
+        let Some(client) = client().await else { return };
+        let table = fresh_table("rp_bff_test");
+        let runs: Vec<_> = (0..4)
+            .map(|_| {
+                let store = DynamoStore::new(client.clone(), &table);
+                tokio::spawn(async move { store.create_table_if_missing().await })
+            })
+            .collect();
+        for run in runs {
+            run.await
+                .unwrap()
+                .expect("a concurrent create_table_if_missing failed");
+        }
+        assert_eq!(ttl_attribute(&client, &table).await.as_deref(), Some("ttl"));
+        delete_table(&client, &table).await;
+    }
+
+    /// A process that died between CreateTable and UpdateTimeToLive.
+    #[tokio::test]
+    async fn a_table_without_ttl_gets_it_on_the_next_call() {
+        let Some(client) = client().await else { return };
+        let table = fresh_table("rp_bff_test");
         client
-            .delete_table()
+            .create_table()
             .table_name(&table)
+            .billing_mode(BillingMode::PayPerRequest)
+            .attribute_definitions(
+                AttributeDefinition::builder()
+                    .attribute_name("pk")
+                    .attribute_type(ScalarAttributeType::S)
+                    .build()
+                    .unwrap(),
+            )
+            .key_schema(
+                KeySchemaElement::builder()
+                    .attribute_name("pk")
+                    .key_type(KeyType::Hash)
+                    .build()
+                    .unwrap(),
+            )
             .send()
             .await
             .unwrap();
+        assert_eq!(ttl_attribute(&client, &table).await, None);
+
+        let store = DynamoStore::new(client.clone(), &table);
+        store.create_table_if_missing().await.unwrap();
+        assert_eq!(ttl_attribute(&client, &table).await.as_deref(), Some("ttl"));
+        // And once it is on, calling again is still fine.
+        store.create_table_if_missing().await.unwrap();
+
+        delete_table(&client, &table).await;
     }
 }
 

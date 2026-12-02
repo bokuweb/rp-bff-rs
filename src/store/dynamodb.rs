@@ -15,10 +15,10 @@ use crate::session::{LoginState, PendingLogin, Session, SessionId, UnixMillis};
 use async_trait::async_trait;
 use aws_sdk_dynamodb::{
     Client,
-    error::DisplayErrorContext,
+    error::{DisplayErrorContext, ProvideErrorMetadata},
     types::{
         AttributeDefinition, AttributeValue, BillingMode, KeySchemaElement, KeyType, ReturnValue,
-        ScalarAttributeType, TableStatus, TimeToLiveSpecification,
+        ScalarAttributeType, TableStatus, TimeToLiveSpecification, TimeToLiveStatus,
     },
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -41,8 +41,12 @@ impl DynamoStore {
         }
     }
 
-    /// Creates the table (on-demand billing) and turns on TTL when the table
-    /// does not exist. For DynamoDB Local; in AWS, create the table with IaC.
+    /// Creates the table (on-demand billing) if it does not exist, and makes
+    /// sure TTL is on. For DynamoDB Local; in AWS, create the table with IaC.
+    ///
+    /// Safe to call from several instances at once, and again after a process
+    /// died between creating the table and turning on TTL: TTL is checked on
+    /// every call, not only for a table this call created.
     pub async fn create_table_if_missing(&self) -> Result<(), StoreError> {
         match self
             .client
@@ -51,12 +55,20 @@ impl DynamoStore {
             .send()
             .await
         {
-            Ok(_) => return Ok(()),
+            Ok(_) => {}
             Err(e)
                 if e.as_service_error()
-                    .is_some_and(|s| s.is_resource_not_found_exception()) => {}
+                    .is_some_and(|s| s.is_resource_not_found_exception()) =>
+            {
+                self.create_table().await?;
+            }
             Err(e) => return Err(store_error(e)),
         }
+        self.wait_until_active().await?;
+        self.ensure_ttl().await
+    }
+
+    async fn create_table(&self) -> Result<(), StoreError> {
         let created = self
             .client
             .create_table()
@@ -79,13 +91,19 @@ impl DynamoStore {
             .send()
             .await;
         // Another instance may have created it between our check and now.
-        if let Err(e) = created
-            && !e
-                .as_service_error()
-                .is_some_and(|s| s.is_resource_in_use_exception())
-        {
-            return Err(store_error(e));
+        match created {
+            Err(e)
+                if !e
+                    .as_service_error()
+                    .is_some_and(|s| s.is_resource_in_use_exception()) =>
+            {
+                Err(store_error(e))
+            }
+            _ => Ok(()),
         }
+    }
+
+    async fn wait_until_active(&self) -> Result<(), StoreError> {
         loop {
             let out = self
                 .client
@@ -95,11 +113,31 @@ impl DynamoStore {
                 .await
                 .map_err(store_error)?;
             if out.table().and_then(|t| t.table_status()) == Some(&TableStatus::Active) {
-                break;
+                return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        self.client
+    }
+
+    async fn ensure_ttl(&self) -> Result<(), StoreError> {
+        let described = self
+            .client
+            .describe_time_to_live()
+            .table_name(&self.table)
+            .send()
+            .await
+            .map_err(store_error)?;
+        let on = described.time_to_live_description().is_some_and(|d| {
+            matches!(
+                d.time_to_live_status(),
+                Some(TimeToLiveStatus::Enabled | TimeToLiveStatus::Enabling)
+            ) && d.attribute_name() == Some(TTL)
+        });
+        if on {
+            return Ok(());
+        }
+        let updated = self
+            .client
             .update_time_to_live()
             .table_name(&self.table)
             .time_to_live_specification(
@@ -110,9 +148,19 @@ impl DynamoStore {
                     .map_err(store_error)?,
             )
             .send()
-            .await
-            .map_err(store_error)?;
-        Ok(())
+            .await;
+        match updated {
+            Ok(_) => Ok(()),
+            // Another instance turned it on between our check and now. The
+            // SDK has no typed error for this one.
+            Err(e)
+                if e.code() == Some("ValidationException")
+                    && e.message().is_some_and(|m| m.contains("already enabled")) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(store_error(e)),
+        }
     }
 
     async fn put<T: Serialize>(

@@ -51,6 +51,14 @@ impl PostgresStore {
     /// Safe to run on every start.
     pub async fn migrate(&self) -> Result<(), StoreError> {
         let t = &self.table;
+        let mut tx = self.pool.begin().await.map_err(store_error)?;
+        // `CREATE … IF NOT EXISTS` is not safe when several instances start
+        // at once; the lock makes them take turns.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(format!("rp_bff_migrate:{t}"))
+            .execute(&mut *tx)
+            .await
+            .map_err(store_error)?;
         sqlx::query(&format!(
             "CREATE TABLE IF NOT EXISTS {t} (\
                 kind text NOT NULL, \
@@ -59,16 +67,16 @@ impl PostgresStore {
                 expires_at bigint NOT NULL, \
                 PRIMARY KEY (kind, key))"
         ))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(store_error)?;
         sqlx::query(&format!(
             "CREATE INDEX IF NOT EXISTS {t}_expires_at_idx ON {t} (expires_at)"
         ))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(store_error)?;
-        Ok(())
+        tx.commit().await.map_err(store_error)
     }
 
     /// Deletes every row whose `expires_at` has passed and returns how many.

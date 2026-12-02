@@ -214,6 +214,22 @@ mod postgres {
     }
 
     #[tokio::test]
+    async fn instances_starting_together_can_all_migrate() {
+        let Some(pool) = pool().await else { return };
+        let table = fresh_table("rp_bff_test");
+        let runs: Vec<_> = (0..8)
+            .map(|_| {
+                let store = PostgresStore::new(pool.clone(), &table).unwrap();
+                tokio::spawn(async move { store.migrate().await })
+            })
+            .collect();
+        for run in runs {
+            run.await.unwrap().expect("a concurrent migrate failed");
+        }
+        drop_table(&pool, &table).await;
+    }
+
+    #[tokio::test]
     async fn delete_expired_removes_only_rows_past_their_deadline() {
         let Some(pool) = pool().await else { return };
         let table = fresh_table("rp_bff_test");

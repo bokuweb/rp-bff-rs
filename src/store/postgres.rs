@@ -2,8 +2,11 @@
 //!
 //! | kind | key | data | expires_at |
 //! |---|---|---|---|
-//! | `login` | `<state>` | JSON of `PendingLogin` | `expires_at` in epoch milliseconds |
-//! | `session` | `<id>` | JSON of `Session` | `expires_at` in epoch milliseconds |
+//! | `login` | `<state>` | JSON text of `PendingLogin` | `expires_at` in epoch milliseconds |
+//! | `session` | `<id>` | JSON text of `Session` | `expires_at` in epoch milliseconds |
+//!
+//! `data` is `text`, not `jsonb`: `jsonb` rejects `\u0000`, which JSON allows
+//! in a claim.
 //!
 //! Nothing deletes expired rows by itself. Call [`PostgresStore::delete_expired`]
 //! on a timer. The crate checks `expires_at` itself, so a row that is still
@@ -11,7 +14,7 @@
 
 use async_trait::async_trait;
 use serde::{Serialize, de::DeserializeOwned};
-use sqlx::{PgPool, types::Json};
+use sqlx::PgPool;
 
 use super::{SessionStore, StoreError};
 use crate::session::{LoginState, PendingLogin, Session, SessionId, UnixMillis};
@@ -63,7 +66,7 @@ impl PostgresStore {
             "CREATE TABLE IF NOT EXISTS {t} (\
                 kind text NOT NULL, \
                 key text NOT NULL, \
-                data jsonb NOT NULL, \
+                data text NOT NULL, \
                 expires_at bigint NOT NULL, \
                 PRIMARY KEY (kind, key))"
         ))
@@ -99,6 +102,7 @@ impl PostgresStore {
         value: &T,
         expires_at: UnixMillis,
     ) -> Result<(), StoreError> {
+        let data = serde_json::to_string(value).map_err(store_error)?;
         sqlx::query(&format!(
             "INSERT INTO {} (kind, key, data, expires_at) VALUES ($1, $2, $3, $4) \
              ON CONFLICT (kind, key) DO UPDATE \
@@ -107,7 +111,7 @@ impl PostgresStore {
         ))
         .bind(kind)
         .bind(key)
-        .bind(Json(value))
+        .bind(data)
         .bind(millis(expires_at))
         .execute(&self.pool)
         .await
@@ -125,8 +129,9 @@ fn store_error<E: std::error::Error + Send + Sync + 'static>(e: E) -> StoreError
     StoreError(Box::new(e))
 }
 
-fn decode<T: DeserializeOwned>(row: Option<(Json<T>,)>) -> Option<T> {
-    row.map(|(Json(v),)| v)
+fn decode<T: DeserializeOwned>(row: Option<(String,)>) -> Result<Option<T>, StoreError> {
+    row.map(|(data,)| serde_json::from_str(&data).map_err(store_error))
+        .transpose()
 }
 
 #[async_trait]
@@ -147,7 +152,7 @@ impl SessionStore for PostgresStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(store_error)?;
-        Ok(decode(row))
+        decode(row)
     }
 
     async fn put_session(&self, id: &SessionId, session: Session) -> Result<(), StoreError> {
@@ -164,7 +169,7 @@ impl SessionStore for PostgresStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(store_error)?;
-        Ok(decode(row))
+        decode(row)
     }
 
     async fn delete_session(&self, id: &SessionId) -> Result<(), StoreError> {

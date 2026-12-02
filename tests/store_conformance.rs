@@ -43,6 +43,7 @@ fn fresh_table(prefix: &str) -> String {
 
 async fn conformance(store: Arc<dyn SessionStore>) {
     session_put_get_overwrite_delete(&*store).await;
+    claims_with_a_nul_character_round_trip(&*store).await;
     take_login_returns_once(&*store).await;
     concurrent_take_login_returns_exactly_one(store.clone()).await;
     login_and_session_with_the_same_key_do_not_collide(&*store).await;
@@ -65,6 +66,17 @@ async fn session_put_get_overwrite_delete(store: &dyn SessionStore) {
     assert!(store.get_session(&id).await.unwrap().is_none());
     // Deleting what is gone is not an error.
     store.delete_session(&id).await.unwrap();
+}
+
+/// JSON allows `\u0000` in a string, and Postgres `jsonb` does not.
+async fn claims_with_a_nul_character_round_trip(store: &dyn SessionStore) {
+    let id = SessionId::generate();
+    let mut s = session("nul");
+    s.claims = serde_json::json!({"name": "a\u{0000}b", "nested": ["\u{0000}"]});
+    store.put_session(&id, s).await.unwrap();
+    let got = store.get_session(&id).await.unwrap().unwrap();
+    assert_eq!(got.claims["name"], "a\u{0000}b");
+    assert_eq!(got.claims["nested"][0], "\u{0000}");
 }
 
 async fn take_login_returns_once(store: &dyn SessionStore) {

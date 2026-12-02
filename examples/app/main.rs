@@ -9,15 +9,18 @@
 //! One instance: no. `MemoryStore` (the default here) is enough, and sessions
 //! only disappear when the process restarts. Several instances: yes. A login
 //! started on one instance must finish on another, and a session made on one
-//! must be seen by all. Implement `SessionStore` on a shared store, here
-//! DynamoDB (`dynamodb.rs`).
+//! must be seen by all. Use a shared store: the crate ships `DynamoStore`
+//! (feature `dynamodb`) and `PostgresStore` (feature `postgres`).
+//!
+//! The example needs both features (`required-features` in Cargo.toml), so
+//! every command below passes `--features dynamodb,postgres`.
 //!
 //! # Run with the memory store
 //!
 //! ```sh
 //! ISSUER=http://localhost:3000 CLIENT_ID=app CLIENT_SECRET=secret \
 //! REDIRECT_URI=http://localhost:8080/auth/callback PORT=8080 \
-//!   cargo run --example app
+//!   cargo run --features dynamodb,postgres --example app
 //! ```
 //!
 //! Open `http://localhost:8080/`. Optional: `POST_LOGOUT_REDIRECT_URI`,
@@ -33,8 +36,8 @@
 //!   AWS_ENDPOINT_URL=http://localhost:8000 AWS_REGION=us-east-1 \
 //!   AWS_ACCESS_KEY_ID=dummy AWS_SECRET_ACCESS_KEY=dummy \
 //!   ISSUER=http://localhost:3000 CLIENT_ID=app CLIENT_SECRET=secret
-//! PORT=8080 REDIRECT_URI=http://localhost:8080/auth/callback cargo run --example app
-//! PORT=8081 REDIRECT_URI=http://localhost:8081/auth/callback cargo run --example app
+//! PORT=8080 REDIRECT_URI=http://localhost:8080/auth/callback cargo run --features dynamodb,postgres --example app
+//! PORT=8081 REDIRECT_URI=http://localhost:8081/auth/callback cargo run --features dynamodb,postgres --example app
 //! ```
 //!
 //! Both instances share the table `DYNAMODB_TABLE` (default `rp-bff-sessions`).
@@ -43,10 +46,22 @@
 //! it is found in DynamoDB. In AWS, create the table with your IaC (string key
 //! `pk`, TTL attribute `ttl`) and leave `DYNAMODB_CREATE_TABLE` unset.
 //!
+//! # Run two instances on Postgres
+//!
+//! ```sh
+//! docker run -p 5432:5432 -e POSTGRES_PASSWORD=pw postgres:17
+//!
+//! export STORE=postgres DATABASE_URL=postgres://postgres:pw@localhost:5432/postgres \
+//!   ISSUER=http://localhost:3000 CLIENT_ID=app CLIENT_SECRET=secret
+//! ```
+//!
+//! Then start the two instances as above. The table is `POSTGRES_TABLE`
+//! (default `rp_bff`) and the example creates it with `migrate()` at start.
+//! Expired rows stay until `delete_expired()` runs; call it on a timer.
+//!
 //! The notes are in memory in each instance and are not shared.
 
 mod config;
-mod dynamodb;
 mod web;
 
 use std::{
@@ -55,11 +70,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use rp_bff::{Bff, ClientAuth, Config, MemoryStore, SessionStore};
+use rp_bff::{Bff, ClientAuth, Config, DynamoStore, MemoryStore, PostgresStore, SessionStore};
 use tracing_subscriber::EnvFilter;
 
 use config::{AppConfig, StoreKind};
-use dynamodb::DynamoStore;
 use web::AppState;
 
 #[tokio::main]
@@ -116,6 +130,12 @@ async fn run(app: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
             if create_table {
                 store.create_table_if_missing().await?;
             }
+            Arc::new(store)
+        }
+        StoreKind::Postgres { url, table } => {
+            let pool = sqlx::PgPool::connect(&url).await?;
+            let store = PostgresStore::new(pool, table)?;
+            store.migrate().await?;
             Arc::new(store)
         }
     };

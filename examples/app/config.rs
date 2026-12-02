@@ -5,6 +5,7 @@ use std::env;
 pub enum StoreKind {
     Memory,
     DynamoDb { table: String, create_table: bool },
+    Postgres { url: String, table: String },
 }
 
 pub struct AppConfig {
@@ -59,8 +60,20 @@ impl AppConfig {
                 table: env::var("DYNAMODB_TABLE").unwrap_or_else(|_| "rp-bff-sessions".into()),
                 create_table: env::var("DYNAMODB_CREATE_TABLE").is_ok_and(|v| v == "1"),
             },
+            Ok("postgres") => match env::var("DATABASE_URL") {
+                Ok(url) if !url.is_empty() => StoreKind::Postgres {
+                    url,
+                    table: env::var("POSTGRES_TABLE").unwrap_or_else(|_| "rp_bff".into()),
+                },
+                _ => {
+                    problems.push("DATABASE_URL is required when STORE=postgres".into());
+                    StoreKind::Memory
+                }
+            },
             Ok(other) => {
-                problems.push(format!("STORE must be memory or dynamodb, got {other:?}"));
+                problems.push(format!(
+                    "STORE must be memory, dynamodb or postgres, got {other:?}"
+                ));
                 StoreKind::Memory
             }
         };

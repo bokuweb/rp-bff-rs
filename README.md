@@ -66,7 +66,19 @@ client の認証は既定で `client_secret_basic` です。`Config::client_auth
 
 ## store
 
-`MemoryStore` は 1 プロセスの中だけで持つので、開発とテスト向けです。複数のプロセスで動かすときは、`SessionStore` を DynamoDB などで実装してください。`take_login` は「読んで消す」を不可分に行う必要があります（code の使い回しの拒否がこれに依っています）。期限は crate が `expires_at` で確かめるので、store の TTL は掃除のためだけに使えば足ります。
+store は 3 つ同梱しています。
+
+| store | feature | 向いている場面 |
+|---|---|---|
+| `MemoryStore` | 既定 | 開発、テスト、1 プロセスの本番（再起動でセッションが消える） |
+| `DynamoStore` | `dynamodb` | AWS で複数台。TTL 属性 `ttl` で掃除する |
+| `PostgresStore` | `postgres` | すでに Postgres がある。`delete_expired()` を定期的に呼ぶ |
+
+```toml
+rp-bff = { version = "0.1", features = ["dynamodb"] } # または "postgres"
+```
+
+どの store も `take_login` を「読んで消す」不可分な 1 操作で行います（code の使い回しの拒否がこれに依っています）。期限は crate が `expires_at` で確かめるので、store の TTL は掃除のためだけに使えば足ります。ほかの DB を使うときは `SessionStore` を実装し、`tests/store_conformance.rs` の `conformance` で同梱の store と同じ挙動か確かめられます。選び方は [docs/sessions.md](docs/sessions.md) にあります。
 
 ## セッションを Cookie に入れる
 
@@ -89,12 +101,12 @@ let bff = Bff::discover(config, Storage::Cookie(keys)).await?;
 ```bash
 ISSUER=https://auth.example.com CLIENT_ID=app CLIENT_SECRET=secret \
 REDIRECT_URI=http://localhost:8080/auth/callback PORT=8080 \
-  cargo run --example app
+  cargo run --features dynamodb,postgres --example app
 ```
 
 `http://localhost:8080/` を開いてログインします。issuer と URI は https が必須で、http は loopback のホストだけ受けます。
 
-DB が要るかどうかは、動かすプロセスの数で決まります。1 プロセスなら `MemoryStore` で足り、再起動でセッションが消えるだけです。複数のプロセスで動かすなら、ログインを始めたプロセスと終えるプロセスが別になりうるので、共有の store が要ります。例の `STORE=dynamodb` は [examples/app/dynamodb.rs](examples/app/dynamodb.rs) の `DynamoStore` を使い、DynamoDB Local で 2 プロセスを動かす手順は [examples/app/main.rs](examples/app/main.rs) の冒頭にあります。
+DB が要るかどうかは、動かすプロセスの数で決まります。1 プロセスなら `MemoryStore` で足り、再起動でセッションが消えるだけです。複数のプロセスで動かすなら、ログインを始めたプロセスと終えるプロセスが別になりうるので、共有の store が要ります。例は `STORE=memory`（既定）、`dynamodb`、`postgres` を選べます。例は両方の feature が要るので、`--features dynamodb,postgres` を付けて動かします。DynamoDB Local や Postgres で 2 プロセスを動かす手順は [examples/app/main.rs](examples/app/main.rs) の冒頭にあります。
 
 ## 本物の OP での確認
 

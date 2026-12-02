@@ -1,0 +1,13 @@
+# Advisories that `cargo audit` reports but that this crate is not exposed to.
+# Each entry names why; recheck when the dependency moves.
+[advisories]
+ignore = [
+  # rsa (via openidconnect): Marvin is a timing side channel in private-key
+  # operations. rp-bff only verifies RS256 signatures with the OP's public keys.
+  # No fixed rsa release exists.
+  "RUSTSEC-2023-0071",
+  # libsqlite3-sys: listed in Cargo.lock through sqlx's optional SQLite driver,
+  # which no feature of rp-bff enables (`cargo tree --all-features -e all -i
+  # libsqlite3-sys` is empty).
+  "RUSTSEC-2026-0459",
+]

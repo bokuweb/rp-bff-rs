@@ -23,6 +23,8 @@
 
 mod axum;
 mod config;
+#[allow(dead_code)] // wired in by the commit that implements Storage::Cookie
+mod cookie;
 mod flow;
 mod provider;
 mod session;
@@ -35,6 +37,7 @@ use url::Url;
 
 pub use axum::{AuthRejection, AuthSession};
 pub use config::{ClientAuth, Config, ConfigError};
+pub use cookie::{CookieKeys, KeyError};
 pub use provider::ProviderError;
 pub use session::{LoginState, PendingLogin, ReturnTo, Session, SessionId, UnixMillis};
 pub use store::{MemoryStore, SessionStore, StoreError};

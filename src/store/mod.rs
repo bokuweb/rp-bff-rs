@@ -4,6 +4,16 @@ use std::{collections::HashMap, sync::Mutex};
 
 use async_trait::async_trait;
 
+#[cfg(feature = "dynamodb")]
+mod dynamodb;
+#[cfg(feature = "postgres")]
+mod postgres;
+
+#[cfg(feature = "dynamodb")]
+pub use dynamodb::DynamoStore;
+#[cfg(feature = "postgres")]
+pub use postgres::PostgresStore;
+
 use crate::session::{LoginState, PendingLogin, Session, SessionId, UnixMillis};
 
 #[derive(Debug, thiserror::Error)]

@@ -39,6 +39,10 @@ pub use config::{ClientAuth, Config, ConfigError};
 pub use cookie::{CookieKeys, KeyError};
 pub use provider::ProviderError;
 pub use session::{LoginState, PendingLogin, ReturnTo, Session, SessionId, UnixMillis};
+#[cfg(feature = "dynamodb")]
+pub use store::DynamoStore;
+#[cfg(feature = "postgres")]
+pub use store::PostgresStore;
 pub use store::{MemoryStore, SessionStore, StoreError};
 
 use cookie::{CookieChange, Presented, SealError, SealedLogin};

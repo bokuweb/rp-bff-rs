@@ -19,13 +19,15 @@ use aws_sdk_dynamodb::{
         ScalarAttributeType, TableStatus, TimeToLiveSpecification,
     },
 };
-use rp_bff::{LoginState, PendingLogin, Session, SessionId, SessionStore, StoreError, UnixMillis};
+use super::{SessionStore, StoreError};
+use crate::session::{LoginState, PendingLogin, Session, SessionId, UnixMillis};
 use serde::{Serialize, de::DeserializeOwned};
 
 const PK: &str = "pk";
 const DATA: &str = "data";
 const TTL: &str = "ttl";
 
+/// Use [`DynamoStore::new`] with a configured `aws_sdk_dynamodb::Client`.
 pub struct DynamoStore {
     client: Client,
     table: String,
@@ -149,10 +151,33 @@ fn decode<T: DeserializeOwned>(item: &HashMap<String, AttributeValue>) -> Result
     serde_json::from_str(data).map_err(store_error)
 }
 
-/// `DisplayErrorContext` keeps the SDK's whole error chain; the plain
-/// `Display` of an `SdkError` is just "service error".
-fn store_error<E: std::error::Error>(e: E) -> StoreError {
-    StoreError(DisplayErrorContext(&e).to_string().into())
+/// The SDK's own `Display` for a failed call is just "service error". This
+/// shows the whole chain (`DisplayErrorContext`) and still exposes the
+/// original error as `source`, so callers can downcast to it.
+#[derive(Debug)]
+struct SdkFailure {
+    context: String,
+    source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+impl std::fmt::Display for SdkFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.context)
+    }
+}
+
+impl std::error::Error for SdkFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.source)
+    }
+}
+
+fn store_error<E: std::error::Error + Send + Sync + 'static>(e: E) -> StoreError {
+    let context = DisplayErrorContext(&e).to_string();
+    StoreError(Box::new(SdkFailure {
+        context,
+        source: Box::new(e),
+    }))
 }
 
 #[async_trait]

@@ -68,6 +68,20 @@ client の認証は既定で `client_secret_basic` です。`Config::client_auth
 
 `MemoryStore` は 1 プロセスの中だけで持つので、開発とテスト向けです。複数のプロセスで動かすときは、`SessionStore` を DynamoDB などで実装してください。`take_login` は「読んで消す」を不可分に行う必要があります（code の使い回しの拒否がこれに依っています）。期限は crate が `expires_at` で確かめるので、store の TTL は掃除のためだけに使えば足ります。
 
+## セッションを Cookie に入れる
+
+DB を持ちたくない小さなアプリでは、セッションを暗号化して Cookie に入れられます（next-auth の JWT strategy に近い形）。`Bff::discover` に `Storage::Cookie` を渡すだけです。
+
+```rust
+use rp_bff::{Bff, CookieKeys, Storage};
+
+// 32 バイトの鍵を base64 で。鍵の更新は、新しい鍵を先頭にして古い鍵を後ろに足す。
+let keys = CookieKeys::from_base64(&std::env::var("COOKIE_KEY")?, [])?;
+let bff = Bff::discover(config, Storage::Cookie(keys)).await?;
+```
+
+トレードオフ（ログアウトしても盗まれた Cookie が期限まで通る、鍵が漏れると誰のセッションでも作れる、Cookie が大きくなる）は [docs/sessions.md](docs/sessions.md) にあります。`session_ttl` を短くしてください。
+
 ## 例
 
 [examples/app](examples/app) は、アプリに組み込む形をひとまとめにした例です。自前の `AppState`（`FromRef<AppState> for Bff`）、ログインの有無で変わる HTML のページ（`/`）、`AuthSession` の後ろの JSON API（`/api/me`、`/api/notes`）、書き込み route の CSRF 対策（`Sec-Fetch-Site` と `Origin` の確認）を含みます。

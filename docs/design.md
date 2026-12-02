@@ -4,7 +4,8 @@
 
 fraim-auth（OIDC の OP）を、アプリが下流の Cognito pool を挟まずに直接使うための RP 側の部品です（fraim-auth の spike-results.md「決めること」の案 B）。アプリの Rust バックエンド（axum）に組み込み、BFF（Backend for Frontend）として振る舞います。
 
-- ブラウザに token を渡さない。ブラウザが持つのは `__Host-` の Cookie に入ったセッション ID だけで、token はサーバー側の store に置く
+- 既定では、ブラウザに token を渡さない。ブラウザが持つのは `__Host-` の Cookie に入ったセッション ID だけで、token はサーバー側の store に置く
+- DB を持ちたくない小さなアプリ向けに、セッションを暗号化して Cookie に入れる形（`Storage::Cookie`）も選べる。2 つの違いは [sessions.md](sessions.md) にある
 - authorization code フローだけを使い、`nonce` と PKCE（S256）を必ず付ける
 - authorization response の `iss`（RFC 9207）を確かめる
 
@@ -16,7 +17,7 @@ fraim-auth 専用の処理は入れず、標準の OIDC で書きます。その
 Bff（Clone。Arc の中身を共有）
  ├─ Config            … 起動時に検証済みの設定
  ├─ Provider          … discovery の結果と JWKS。鍵が見つからないときだけ JWKS を取り直す
- ├─ dyn SessionStore  … PendingLogin と Session の置き場所。MemoryStore を同梱
+ ├─ Storage           … PendingLogin と Session の置き場所。Store(dyn SessionStore。MemoryStore を同梱) か Cookie(CookieKeys)
  └─ router()          … GET /auth/login、GET <redirect_uri のパス>、POST /auth/logout、GET /auth/session
 AuthSession           … アプリのハンドラが使う extractor。セッションが無ければ 401
 ```
@@ -24,6 +25,8 @@ AuthSession           … アプリのハンドラが使う extractor。セッ�
 コアのフローの判断（state の照合、`iss` の照合、期限）は axum に依存しない関数に置き、axum の層は Cookie とリダイレクトの組み立てだけをします。
 
 ### データ
+
+下の表は `Storage::Store`（既定）の場合です。`Storage::Cookie` では、store に置くものを暗号化して Cookie に入れます（下の「`Storage::Cookie` のとき」）。
 
 | 型 | 中身 | 置き場所と寿命 |
 |---|---|---|
@@ -35,14 +38,26 @@ AuthSession           … アプリのハンドラが使う extractor。セッ�
 
 期限は store の TTL に頼らず、コアが `expires_at` で確かめます。DynamoDB の TTL の削除は遅れるためで、store の TTL は掃除のためだけに使います。
 
-Cookie はどちらも `Path=/; Secure; HttpOnly; SameSite=Lax` です。
+Cookie はどれも `Path=/; Secure; HttpOnly; SameSite=Lax` です。
+
+### `Storage::Cookie` のとき
+
+store を使わず、store に置くはずのものを AES-256-GCM で暗号化して Cookie に入れます。乱数の nonce を毎回作り、AAD に Cookie の名前を入れるので、別の名前の Cookie の中身を持ってきても開けません。選び方と注意は [sessions.md](sessions.md) にあります。
+
+| 何 | Cookie |
+|---|---|
+| `{state, PendingLogin}` | login Cookie（名前は同じ）。callback で開き、`state` を query と定数時間で比べ、`expires_at` を確かめてから、その Cookie を消す。store は使わない |
+| `Session` | `__Host-bff-sess.0`、`.1`、…。暗号化した値を 3800 バイトずつに分ける。書くときは、ブラウザが持っている古い上位の chunk を消す。読むときは `.0` から欠けなく並んでいなければ拒む。AAD は chunk の番号を除いた `__Host-bff-sess` |
+| ログアウト | 開いたセッションの ID token を `id_token_hint` にし、chunk を全部消す |
+
+期限は、この形でもコアが `expires_at` で確かめます。
 
 ### 流れ
 
-1. `GET /auth/login?return_to=/x`：`state`、`nonce`、PKCE を作り、`PendingLogin` を store に置き、そのログインの login Cookie を付けて OP の authorize へ 303 で送る
+1. `GET /auth/login?return_to=/x`：`state`、`nonce`、PKCE を作り、`PendingLogin` を store に置き（`Storage::Cookie` では login Cookie に封じ）、そのログインの login Cookie を付けて OP の authorize へ 303 で送る
 2. `GET <callback>?code&state&iss`：
    1. query の `state` の先頭 8 文字から login Cookie を選び、その値と `state` を定数時間で比べる。無い・違うなら 400
-   2. `PendingLogin` を store から取り出して消す。無い・期限切れなら 400（使い回しの拒否）
+   2. `PendingLogin` を store から取り出して消す。無い・期限切れなら 400（使い回しの拒否）。`Storage::Cookie` では、login Cookie を開いて `PendingLogin` を取り出す。開けなければ 400。使い回しは、成功した callback でブラウザの login Cookie が消えることと、OP の code が 1 回限りであることで止める
    3. `error` が来ていたら 400
    4. `iss` があれば issuer と完全一致を求める。無い場合、discovery が `authorization_response_iss_parameter_supported: true` を出していれば 400
    5. code を `code_verifier` 付きで token endpoint に交換する（client の認証は `client_secret_basic` か `client_secret_post`）

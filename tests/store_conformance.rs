@@ -33,6 +33,7 @@ fn session(sub: &str) -> Session {
 }
 
 /// A fresh name per run, usable as a DynamoDB or Postgres table name.
+#[cfg(any(feature = "dynamodb", feature = "postgres"))]
 fn fresh_table(prefix: &str) -> String {
     format!(
         "{prefix}_{}",

@@ -118,10 +118,12 @@ impl<E: Into<Failure>> From<E> for CallbackError {
     }
 }
 
-/// A login that has started: the `state`, and what its cookie holds.
+/// A login that has started: the `state`, what its cookie holds, and the
+/// older login cookies to remove.
 pub(crate) struct StartedLogin {
     pub state: LoginState,
     pub cookie_value: String,
+    pub stale: Vec<CookieChange>,
 }
 
 /// A login that has finished: the cookies to change, and where to go next.
@@ -156,6 +158,7 @@ impl Bff {
     /// The authorize URL, and the `state` with the value of its login cookie.
     pub(crate) async fn start_login(
         &self,
+        presented: &Presented,
         return_to: ReturnTo,
     ) -> Result<(Url, StartedLogin), Failure> {
         let Inner {
@@ -173,17 +176,29 @@ impl Bff {
             return_to,
             expires_at: UnixMillis::now().after(config.login_ttl),
         };
-        let cookie_value = match storage {
+        let (cookie_value, stale) = match storage {
             Storage::Store(store) => {
                 store.put_login(&state, login).await?;
-                state.as_str().to_owned()
+                // The value is only the state, so the order the browser sends
+                // them in (creation order, RFC 6265 5.4) is the only age known.
+                let stale = cookie::stale_logins(presented, |name, value| {
+                    let ok = LoginState::parse(value).is_some()
+                        && cookie::login_cookie_name(value).as_deref() == Some(name);
+                    ok.then_some(())
+                });
+                (state.as_str().to_owned(), stale)
             }
             Storage::Cookie(keys) => {
                 let name = cookie::login_cookie_name(state.as_str())
                     .expect("a generated state is token-shaped");
                 let state = state.as_str().to_owned();
                 let aad = cookie::aad(&config.issuer, &config.client_id, &name);
-                cookie::seal(keys, &aad, &SealedLogin { state, login })?
+                let sealed = cookie::seal(keys, &aad, &SealedLogin { state, login })?;
+                let stale = cookie::stale_logins(presented, |name, value| {
+                    let aad = cookie::aad(&config.issuer, &config.client_id, name);
+                    cookie::open::<SealedLogin>(keys, &aad, value).map(|s| s.login.expires_at)
+                });
+                (sealed, stale)
             }
         };
         Ok((
@@ -191,6 +206,7 @@ impl Bff {
             StartedLogin {
                 state,
                 cookie_value,
+                stale,
             },
         ))
     }

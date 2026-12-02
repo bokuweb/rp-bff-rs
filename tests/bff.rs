@@ -502,6 +502,46 @@ async fn an_encoded_twin_does_not_override_the_real_session_cookie(mode) {
     }
 }
 
+async fn repeated_logins_keep_only_the_newest_three_login_cookies(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    // A cross-site page can drive `/auth/login` as often as it likes. `"`
+    // doubles under JSON escaping, so this is the biggest login cookie.
+    let return_to = format!("/{}", "\"".repeat(511));
+    let mut callbacks = Vec::new();
+    for _ in 0..10 {
+        callbacks.push(rp.begin(&mut b, Some(&return_to)).await.1);
+    }
+    let cookies = b.cookies(&rp.base);
+    let logins = cookies
+        .iter()
+        .filter(|(name, _)| name.starts_with(LOGIN_COOKIE_PREFIX))
+        .count();
+    assert!(logins <= 3, "{logins} login cookies");
+    let header: usize = cookies.iter().map(|(n, v)| n.len() + v.len() + 3).sum();
+    assert!(header <= 3 * 4096, "a {header} byte Cookie header");
+
+    for callback in callbacks[7..].iter().rev() {
+        let done = b.get(callback).await;
+        assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    }
+    assert_generic_400(&b.get(&callbacks[6]).await);
+}
+
+async fn starting_a_login_removes_unreadable_login_cookies(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    let junk = format!("{LOGIN_COOKIE_PREFIX}junkjunk");
+    b.set_cookie(&rp.base, &junk, "junk");
+    let login = b.get(&rp.login_url(None)).await;
+    assert_eq!(login.status, StatusCode::SEE_OTHER);
+    assert!(
+        login.set_cookie(&junk).is_some_and(|c| c.contains("Max-Age=0")),
+        "{:?}",
+        login.set_cookies()
+    );
+}
+
 async fn malformed_callback_query_gets_the_uniform_400(mode) {
     let rp = Rp::start(Opts::mode(mode)).await;
     let mut b = Browser::new();
@@ -828,7 +868,7 @@ async fn cookie_mode_a_missing_chunk_is_not_a_session() {
 
     b.jar
         .values_mut()
-        .for_each(|jar| drop(jar.remove(&format!("{CHUNK_PREFIX}1"))));
+        .for_each(|jar| jar.remove(&format!("{CHUNK_PREFIX}1")));
     assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
 }
 
@@ -915,6 +955,38 @@ async fn cookie_mode_concurrent_callbacks_do_not_leave_a_mixed_chunk_set() {
         "{}",
         out.location()
     );
+}
+
+#[tokio::test]
+async fn cookie_mode_the_login_cookie_fits_for_every_return_to_the_login_takes() {
+    let rp = Rp::start(cookie_opts()).await;
+    // `"` doubles under JSON escaping: the worst byte for the cookie's size.
+    let quotes = |n| format!("/{}", "\"".repeat(n));
+    for (return_to, kept) in [
+        (quotes(511), true),
+        (quotes(2047), false),
+        (quotes(512), false),
+    ] {
+        let mut b = Browser::new();
+        let (login, callback) = rp.begin(&mut b, Some(&return_to)).await;
+        let name = login_cookie_name(&query(&login.location())["state"]);
+        let line = login.set_cookie(&name).unwrap();
+        let name_value = line.split(';').next().unwrap();
+        assert!(
+            name_value.len() <= 4096,
+            "a browser drops a {} byte cookie ({} byte return_to)",
+            name_value.len(),
+            return_to.len()
+        );
+        let done = b.get(&callback).await;
+        let expected = if kept { return_to.as_str() } else { "/" };
+        assert_eq!(
+            done.location(),
+            expected,
+            "{} byte return_to",
+            return_to.len()
+        );
+    }
 }
 
 #[tokio::test]

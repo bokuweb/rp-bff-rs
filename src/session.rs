@@ -98,7 +98,9 @@ token_type!(
 pub struct ReturnTo(String);
 
 impl ReturnTo {
-    const MAX_LEN: usize = 2048;
+    /// JSON escaping can double it (`"` and `\`), and a sealed login cookie
+    /// with twice this still fits in the 4096 bytes a browser keeps.
+    const MAX_LEN: usize = 512;
 
     pub fn root() -> Self {
         Self("/".to_owned())
@@ -206,10 +208,10 @@ mod tests {
     }
 
     #[test]
-    fn return_to_is_capped_at_2048_bytes() {
-        let at_cap = format!("/{}", "a".repeat(2047));
+    fn return_to_is_capped_at_512_bytes() {
+        let at_cap = format!("/{}", "a".repeat(511));
         assert_eq!(ReturnTo::parse(&at_cap).as_str(), at_cap);
-        let over = format!("/{}", "a".repeat(2048));
+        let over = format!("/{}", "a".repeat(512));
         assert_eq!(ReturnTo::parse(&over).as_str(), "/");
     }
 

@@ -161,6 +161,7 @@ struct LoginQuery {
 
 async fn login(
     State(bff): State<Bff>,
+    headers: HeaderMap,
     query: Result<Query<LoginQuery>, QueryRejection>,
 ) -> Response {
     // A query that does not parse (a repeated `return_to`, say) is the same as none.
@@ -168,15 +169,18 @@ async fn login(
         .ok()
         .and_then(|Query(q)| q.return_to)
         .map_or_else(ReturnTo::root, |r| ReturnTo::parse(&r));
-    match bff.start_login(return_to).await {
+    match bff.start_login(&presented(&headers), return_to).await {
         Ok((url, started)) => {
             let cookie = login_cookie(
                 started.state.as_str(),
                 started.cookie_value,
                 bff.login_ttl(),
             );
+            // The removals first: should one share the new cookie's name, the
+            // new cookie is the line the browser applies last.
             no_store(
                 (
+                    set_cookies(started.stale),
                     AppendHeaders([(header::SET_COOKIE, cookie.to_string())]),
                     Redirect::to(url.as_str()),
                 )

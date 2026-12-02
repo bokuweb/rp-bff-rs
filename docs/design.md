@@ -33,8 +33,8 @@ AuthSession           … アプリのハンドラが使う extractor。セッ�
 | `PendingLogin` | `deployment`（issuer と client_id）、`nonce`、`pkce_verifier`、`return_to`、`expires_at` | store に `state` をキーにして置く。既定 10 分。callback で取り出すと同時に消す（1 回限り） |
 | `Session` | `deployment`（issuer と client_id）、`sub`、ID token の claims、ID token の生の文字列（ログアウトの `id_token_hint` 用）、access token とその期限、`expires_at` | store に `SessionId` をキーにして置く。既定 8 時間 |
 | `SessionId` | 32 バイトの乱数を base64url にしたもの | Cookie `__Host-bff-session` |
-| login Cookie | `state` の全体 | Cookie `__Host-bff-login-<state の先頭 8 文字>`。ログインごとに 1 つ作り、`Max-Age` は `login_ttl`（途中で放置されたものは期限で消える）。ログインを始めたブラウザと callback を結び付ける（login CSRF 対策）。1 つのブラウザで複数のログインを同時に進めても、互いを上書きしない |
-| `ReturnTo` | ログイン後に戻るパス。`/` で始まり、`//` や `/\` で始まらないものだけ | `PendingLogin` の中 |
+| login Cookie | `state` の全体 | Cookie `__Host-bff-login-<state の先頭 8 文字>`。ログインごとに 1 つ作り、`Max-Age` は `login_ttl`（途中で放置されたものは期限で消える）。ログインを始めたブラウザと callback を結び付ける（login CSRF 対策）。1 つのブラウザで複数のログインを同時に進めても、互いを上書きしない。ただし、ログインを始めるときに残すのは新しいものを含めて 3 つまでで、古いものから消す（どのページからでも `/auth/login` へ送れるので、上限が無いと Cookie ヘッダーがプロキシに断られる大きさまで育つ）。古さは、`Storage::Store` ではブラウザが送ってきた順（同じ Path の Cookie は作られた順に送られる。RFC 6265 5.4）、`Storage::Cookie` では封じた `expires_at` で決める。読めない login Cookie は数に入れずに消す |
+| `ReturnTo` | ログイン後に戻るパス。`/` で始まり、`//` や `/\` で始まらない、512 バイトまでのものだけ。JSON にすると `"` と `\` は 2 倍になるが、それでも `Storage::Cookie` の login Cookie は 4096 バイトに収まる | `PendingLogin` の中 |
 
 1 つの store を、issuer か client_id が違う複数の RP で共有してもかまいません。コアは、`deployment` が自分のものでない `PendingLogin` と `Session` を無いものとして扱い（callback は 400、保護された route は 401）、消しません。取り出してしまった `PendingLogin` は store に戻します。ログアウトや、ログインで前のセッションを置き換えるときも、自分のものでないセッションは消しません。同じホストの別のポートで動く RP には、ブラウザが同じ Cookie を送るので、これが無いと別の client の access token を渡してしまいます。
 

@@ -383,11 +383,34 @@ impl Resp {
     }
 }
 
+/// One authority's cookies in creation order, which is the order a browser
+/// sends cookies of equal path in (RFC 6265, 5.4). Replacing a cookie keeps
+/// its creation time.
+#[derive(Clone, Default)]
+pub struct Jar(Vec<(String, String)>);
+
+impl Jar {
+    fn get(&self, name: &str) -> Option<&String> {
+        self.0.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+    }
+
+    fn insert(&mut self, name: &str, value: &str) {
+        match self.0.iter_mut().find(|(n, _)| n == name) {
+            Some((_, v)) => *v = value.to_owned(),
+            None => self.0.push((name.to_owned(), value.to_owned())),
+        }
+    }
+
+    pub fn remove(&mut self, name: &str) {
+        self.0.retain(|(n, _)| n != name);
+    }
+}
+
 /// A cookie jar per authority that ignores `Secure` (the tests run on http).
 #[derive(Clone)]
 pub struct Browser {
     client: reqwest::Client,
-    pub jar: HashMap<String, HashMap<String, String>>,
+    pub jar: HashMap<String, Jar>,
 }
 
 impl Browser {
@@ -435,7 +458,7 @@ impl Browser {
         let mut all: Vec<_> = self
             .jar
             .get(&authority(url))
-            .map(|c| c.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .map(|c| c.0.clone())
             .unwrap_or_default();
         all.sort();
         all
@@ -445,7 +468,7 @@ impl Browser {
         self.jar
             .entry(authority(url))
             .or_default()
-            .insert(name.to_owned(), value.to_owned());
+            .insert(name, value);
     }
 
     /// Applies a response's `Set-Cookie` lines, as a browser does when the
@@ -459,7 +482,7 @@ impl Browser {
             if removed {
                 jar.remove(name);
             } else {
-                jar.insert(name.to_owned(), value.to_owned());
+                jar.insert(name, value);
             }
         }
     }
@@ -467,8 +490,9 @@ impl Browser {
     async fn send(&mut self, req: reqwest::RequestBuilder, url: &str) -> Resp {
         let authority = authority(url);
         let mut req = req;
-        if let Some(cookies) = self.jar.get(&authority).filter(|c| !c.is_empty()) {
+        if let Some(cookies) = self.jar.get(&authority).filter(|c| !c.0.is_empty()) {
             let line = cookies
+                .0
                 .iter()
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect::<Vec<_>>()

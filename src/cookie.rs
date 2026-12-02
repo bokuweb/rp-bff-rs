@@ -20,6 +20,11 @@ use crate::session::PendingLogin;
 pub(crate) const SESSION_COOKIE: &str = "__Host-bff-session";
 const LOGIN_COOKIE_PREFIX: &str = "__Host-bff-login-";
 const LOGIN_COOKIE_ID_LEN: usize = 8;
+/// A login that starts leaves at most this many login cookies in the browser,
+/// its own included. Any page can send the browser to `/auth/login`, and
+/// without a bound the cookies would grow the request header until proxies
+/// refuse every request.
+const MAX_LOGINS: usize = 3;
 
 /// The sealed session is one logical cookie split over `<this>.0`, `.1`, …
 /// This is also the name part of its AAD, so every chunk set opens under one
@@ -214,6 +219,14 @@ impl Presented {
             .map(|(_, v)| v.as_str())
     }
 
+    /// The login cookies present, as (name, value), in the order sent.
+    fn logins(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0
+            .iter()
+            .filter(|(n, _)| n.starts_with(LOGIN_COOKIE_PREFIX))
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+    }
+
     /// The session chunks present, as (index, value).
     fn chunks(&self) -> Vec<(usize, &str)> {
         self.0
@@ -221,6 +234,31 @@ impl Presented {
             .filter_map(|(n, v)| Some((chunk_index(n)?, v.as_str())))
             .collect()
     }
+}
+
+/// The login cookies to remove when a login starts, so that with the new one
+/// the browser holds at most `MAX_LOGINS`. `age(name, value)` orders them, a
+/// greater one being newer, with ties going by the order sent; `None` means
+/// the cookie is unreadable, and those always go.
+pub(crate) fn stale_logins<K: Ord>(
+    presented: &Presented,
+    age: impl Fn(&str, &str) -> Option<K>,
+) -> Vec<CookieChange> {
+    let mut readable = Vec::new();
+    let mut stale = Vec::new();
+    for (sent, (name, value)) in presented.logins().enumerate() {
+        match age(name, value) {
+            Some(age) => readable.push(((age, sent), name)),
+            None => stale.push(name),
+        }
+    }
+    readable.sort_by(|a, b| a.0.cmp(&b.0));
+    let excess = readable.len().saturating_sub(MAX_LOGINS - 1);
+    stale.extend(readable[..excess].iter().map(|(_, name)| *name));
+    stale
+        .into_iter()
+        .map(|name| CookieChange::Remove(name.to_owned()))
+        .collect()
 }
 
 /// A change to make to the browser's cookies. The HTTP layer turns these into
@@ -538,6 +576,34 @@ mod tests {
             ["__Host-bff-sess.1", "__Host-bff-sess.3"]
         );
         assert_eq!(removed(&clear_session(&presented(&[]))), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_new_login_keeps_the_two_newest_and_drops_the_unreadable() {
+        let browser = presented(&[
+            ("__Host-bff-login-aaaaaaaa", "3"),
+            ("__Host-bff-login-bbbbbbbb", "junk"),
+            ("__Host-bff-login-cccccccc", "1"),
+            ("__Host-bff-session", "9"),
+            ("__Host-bff-login-dddddddd", "2"),
+            ("__Host-bff-login-eeeeeeee", "2"),
+        ]);
+        let changes = stale_logins(&browser, |_, v| v.parse::<u8>().ok());
+        assert_eq!(
+            removed(&changes),
+            [
+                "__Host-bff-login-bbbbbbbb",
+                "__Host-bff-login-cccccccc",
+                "__Host-bff-login-dddddddd"
+            ]
+        );
+        assert_eq!(
+            removed(&stale_logins(
+                &presented(&[("__Host-bff-login-a", "1")]),
+                |_, v| v.parse::<u8>().ok()
+            )),
+            Vec::<&str>::new()
+        );
     }
 
     #[test]

@@ -4,6 +4,8 @@
 //! name as AAD, so a value copied under another name fails to open. The result
 //! is `base64url(nonce || ciphertext)`.
 
+use std::sync::Arc;
+
 use aes_gcm::{
     Aes256Gcm, KeyInit,
     aead::{Aead, Payload, generic_array::GenericArray},
@@ -54,7 +56,11 @@ pub(crate) enum SealError {
 /// tries the current key, then each previous one, so a key can be rotated
 /// without logging everyone out.
 #[derive(Clone)]
-pub struct CookieKeys {
+pub struct CookieKeys(Arc<Ciphers>);
+
+/// Behind an `Arc`: an expanded AES key is about a kilobyte, and the keys are
+/// cloned with `Storage`.
+struct Ciphers {
     current: Aes256Gcm,
     previous: Vec<Aes256Gcm>,
 }
@@ -63,17 +69,17 @@ impl std::fmt::Debug for CookieKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CookieKeys")
             .field("keys", &"[redacted]")
-            .field("previous", &self.previous.len())
+            .field("previous", &self.0.previous.len())
             .finish()
     }
 }
 
 impl CookieKeys {
     pub fn new(current: [u8; KEY_LEN], previous: impl IntoIterator<Item = [u8; KEY_LEN]>) -> Self {
-        Self {
+        Self(Arc::new(Ciphers {
             current: cipher(current),
             previous: previous.into_iter().map(cipher).collect(),
-        }
+        }))
     }
 
     /// For keys kept in an environment variable or a secret store. Each key is
@@ -92,7 +98,7 @@ impl CookieKeys {
     }
 
     fn all(&self) -> impl Iterator<Item = &Aes256Gcm> {
-        std::iter::once(&self.current).chain(&self.previous)
+        std::iter::once(&self.0.current).chain(&self.0.previous)
     }
 }
 
@@ -126,6 +132,7 @@ pub(crate) fn seal<T: Serialize>(
     let mut nonce = [0u8; NONCE_LEN];
     rand::rng().fill_bytes(&mut nonce);
     let sealed = keys
+        .0
         .current
         .encrypt(
             &GenericArray::from(nonce),

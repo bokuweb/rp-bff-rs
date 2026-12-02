@@ -45,6 +45,33 @@ pub use store::{MemoryStore, SessionStore, StoreError};
 use flow::{CallbackQuery, Rejection};
 use provider::Provider;
 
+/// Where the session lives.
+#[derive(Clone)]
+pub enum Storage {
+    /// On the server. The cookie holds only a random session id.
+    Store(Arc<dyn SessionStore>),
+    /// In the cookie itself, sealed with these keys.
+    Cookie(CookieKeys),
+}
+
+impl<T: SessionStore + 'static> From<Arc<T>> for Storage {
+    fn from(store: Arc<T>) -> Self {
+        Self::Store(store)
+    }
+}
+
+impl From<Arc<dyn SessionStore>> for Storage {
+    fn from(store: Arc<dyn SessionStore>) -> Self {
+        Self::Store(store)
+    }
+}
+
+impl From<CookieKeys> for Storage {
+    fn from(keys: CookieKeys) -> Self {
+        Self::Cookie(keys)
+    }
+}
+
 /// The relying party. Cheap to clone; clones share everything.
 #[derive(Clone)]
 pub struct Bff {
@@ -78,8 +105,14 @@ impl Bff {
     /// Fetches the OP's discovery document and JWKS.
     pub async fn discover(
         config: Config,
-        store: Arc<dyn SessionStore>,
+        storage: impl Into<Storage>,
     ) -> Result<Self, ProviderError> {
+        // Placeholder until `Storage::Cookie` is implemented: it runs on an
+        // in-memory store.
+        let store = match storage.into() {
+            Storage::Store(store) => store,
+            Storage::Cookie(_) => Arc::new(MemoryStore::new()),
+        };
         let provider = Provider::discover(&config).await?;
         Ok(Self {
             inner: Arc::new(Inner {

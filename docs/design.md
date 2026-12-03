@@ -81,7 +81,7 @@ callback で失敗したときの応答は、理由を区別しない 400 にし
 
 | 入れない | 理由 |
 |---|---|
-| refresh token による更新 | fraim-auth は今のところ下流に refresh token を出す設計ではない。セッションが切れたら入り直す（OP 側のセッションが残っていれば画面は出ない）。セッションは access token より長く残ることがあるので、`AuthSession::access_token()` は期限を過ぎた token を返さない（`None`）。token が要る handler は、そのとき `/auth/login` へ送り直す |
+| refresh token による更新 | fraim-auth は今のところ下流に refresh token を出す設計ではない。セッションが切れたら入り直す（OP 側のセッションが残っていれば画面は出ない）。セッションは access token より長く残ることがあるので、`AuthSession::access_token()` は期限を過ぎた token を返さない（`None`）。`AuthSession` は `sub()`、`claims()`、`access_token()` だけを出し、`Session` そのものは渡さないので、期限を過ぎた token を読む口はほかに無い。token が要る handler は、そのとき `/auth/login` へ送り直す |
 | API へのプロキシ | アプリのバックエンド自身が BFF なので、ハンドラが `AuthSession` から直接 token を使えばよい |
 | implicit / hybrid、`client_secret_jwt` など | fraim-auth が出さない |
 

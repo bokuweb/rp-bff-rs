@@ -1027,3 +1027,18 @@ async fn concurrent_logins_leave_at_most_three_login_cookies(mode) {
     assert!(header <= 3 * 4096, "{mode:?}: a {header} byte Cookie header");
 }
 }
+
+both_modes! {
+async fn an_app_reads_the_claims_and_only_a_live_access_token(mode) {
+    // `AuthSession` hands out `sub`, the claims and `access_token()`, which
+    // hides an expired token; nothing hands out the raw session (its
+    // compile_fail doctest in src/axum.rs).
+    let rp = Rp::start(Opts::mode(mode)).await;
+    rp.op.set(|b| b.access_token_ttl = 0);
+    let mut b = Browser::new();
+    rp.login(&mut b, None).await;
+    assert_eq!(b.get(&rp.url("/email")).await.body, "user@example.com");
+    assert_eq!(b.get(&rp.url("/me")).await.body, format!("hello {SUB}"));
+    assert_eq!(b.get(&rp.url("/token")).await.body, "none");
+}
+}

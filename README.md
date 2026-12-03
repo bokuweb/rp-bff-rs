@@ -58,7 +58,7 @@ let app = Router::new()
     .with_state(AppState { bff, db });
 ```
 
-アプリのハンドラは `AuthSession` を引数に取れば、ログインしていないときに 401 を返せます。`AuthSession::session()` から ID token の claims を、`AuthSession::access_token()` から access token を読めます。access token は期限を過ぎると `None` になります（セッションは残ります）。
+アプリのハンドラは `AuthSession` を引数に取れば、ログインしていないときに 401 を返せます。`AuthSession::sub()` と `AuthSession::claims()` から ID token の `sub` と claims を、`AuthSession::access_token()` から access token を読めます。access token は期限を過ぎると `None` になります（セッションは残ります）。access token を期限に関わらず読む口はありません。
 
 `POST /auth/logout` は、ほかのオリジンから（兄弟のサブドメインを含む）なら 403 を返し、セッションも Cookie も変えません。`fetch` で呼ぶときも、ブラウザが付ける `Sec-Fetch-Site` と `Origin` のままで通ります。一方 `AuthSession` の後ろの route は CSRF 対策を SameSite=Lax だけに頼るので、状態を変える route では `Sec-Fetch-Site` やカスタムヘッダーなども確かめてください。
 

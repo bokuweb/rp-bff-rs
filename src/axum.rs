@@ -74,18 +74,28 @@ impl Bff {
 
 /// Extractor for handlers that need a logged-in user. Responds 401 when the
 /// browser has no live session.
+///
+/// The access token is reachable only through [`AuthSession::access_token`],
+/// which hides it once it has expired; the session itself is not handed out.
+///
+/// ```compile_fail
+/// fn raw(auth: &rp_bff::AuthSession) -> &str {
+///     &auth.session().access_token
+/// }
+/// ```
 #[derive(Debug)]
 pub struct AuthSession {
     session: Session,
 }
 
 impl AuthSession {
-    pub fn session(&self) -> &Session {
-        &self.session
-    }
-
     pub fn sub(&self) -> &str {
         &self.session.sub
+    }
+
+    /// The verified ID token claims.
+    pub fn claims(&self) -> &serde_json::Value {
+        &self.session.claims
     }
 
     /// The access token, or `None` once it has expired. The session can
@@ -238,6 +248,7 @@ async fn logout(State(bff): State<Bff>, headers: HeaderMap) -> Response {
 }
 
 async fn session(auth: AuthSession) -> Response {
-    let s = auth.session();
-    no_store(Json(serde_json::json!({ "sub": s.sub, "claims": s.claims })).into_response())
+    no_store(
+        Json(serde_json::json!({ "sub": auth.sub(), "claims": auth.claims() })).into_response(),
+    )
 }

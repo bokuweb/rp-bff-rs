@@ -813,6 +813,7 @@ impl Rp {
         let app = Router::new()
             .route("/me", get(me))
             .route("/token", get(current_access_token))
+            .route("/email", get(email))
             .merge(bff.router())
             .with_state(state);
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -878,6 +879,10 @@ impl FromRef<AppState> for Bff {
 
 async fn me(State(state): State<AppState>, auth: AuthSession) -> String {
     format!("{} {}", state.greeting, auth.sub())
+}
+
+async fn email(auth: AuthSession) -> String {
+    auth.claims()["email"].as_str().unwrap_or("none").to_owned()
 }
 
 async fn current_access_token(auth: AuthSession) -> String {

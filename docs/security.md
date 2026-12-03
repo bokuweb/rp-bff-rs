@@ -17,7 +17,6 @@ rp-bff が従う仕様の要件を 1 つずつ挙げ、どう満たしている�
 
 重い順です。どれも、それだけでほかのユーザーのセッションや token を取れるものではありません。
 
-3. token response の `token_type` を確かめない。`Bearer` 以外（`DPoP` など）でも受け、`AuthSession::access_token()` でアプリに渡す（OIDC Core §3.1.3.5、RFC 6749 §7.1）
 4. ID token の `azp` を確かめない。`aud` が自分だけでも、`azp` が別の client の ID token を受ける（OIDC Core §3.1.3.7 step 5、SHOULD）。openidconnect 4.1 はこの確認をしない
 
 ## OAuth 2.0 Security BCP（RFC 9700）
@@ -87,7 +86,7 @@ rp-bff が従う仕様の要件を 1 つずつ挙げ、どう満たしている�
 | §3.1.2.7 MUST：応答を RFC 6749 §4.1.2 と §10.12 に従って確かめる（state、error） | state の照合（src/flow.rs:64）、error は 400（src/flow.rs:104） | `tests/bff.rs::state_in_query_must_match_login_cookie`、`tests/bff.rs::error_from_the_op_is_rejected`、`tests/bff.rs::malformed_callback_query_gets_the_uniform_400` |
 | §3.1.3.1 MUST：登録した方式で client 認証し、`redirect_uri` を authorize と同じ値で送る（RFC 6749 §4.1.3） | `client_secret_basic` か `client_secret_post`（src/provider.rs:123） | `tests/bff.rs::happy_path`、`tests/bff.rs::client_secret_post_sends_credentials_in_the_body`、`tests/security.rs::the_token_request_repeats_the_redirect_uri` |
 | §3.1.3.3、§3.1.3.4：ID token の無い応答や error の応答でログインさせない | ID token が無ければ拒む（src/provider.rs:192）。交換の失敗は 400 | `tests/security.rs::a_token_response_without_an_id_token_is_rejected`、`tests/security.rs::a_token_endpoint_error_is_rejected` |
-| §3.1.3.5 MUST（RFC 6749 §5.1、§7.1）：token response を確かめる。理解できない `token_type` の access token を使わない | **未達**。`token_type` を確かめず、`AuthSession::access_token()` でアプリに渡す（src/provider.rs:195） | `tests/security.rs::a_token_type_other_than_bearer_is_rejected` |
+| §3.1.3.5 MUST（RFC 6749 §5.1、§7.1）：token response を確かめる。理解できない `token_type` の access token を使わない | `token_type` が `Bearer`（大文字小文字を区別しない）でなければ、callback は理由を区別しない 400 で、セッションを作らない（src/provider.rs:219） | `tests/security.rs::a_token_type_other_than_bearer_is_rejected` |
 | §3.1.3.7 step 1 SHOULD：暗号化した ID token を復号する | N/A: 暗号化を取り決めない（JWE は openidconnect が拒む） | |
 | §3.1.3.7 step 2 MUST：`iss` が issuer と完全一致 | openidconnect の `IdTokenVerifier`（src/provider.rs:234）。`iss` の無い ID token は token response を読む段階で拒まれる | `tests/security.rs::an_id_token_from_another_issuer_is_rejected` |
 | §3.1.3.7 step 3 MUST：`aud` に client_id を含み、信頼しない別の audience を含まない | 同上。別の audience を信頼する関数は設定しない | `tests/security.rs::an_id_token_for_another_audience_is_rejected`、`tests/security.rs::an_id_token_with_an_untrusted_extra_audience_is_rejected` |

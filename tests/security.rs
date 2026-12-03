@@ -388,10 +388,22 @@ async fn an_id_token_whose_claims_are_not_utf8_is_rejected() {
 }
 
 #[tokio::test]
-#[ignore = "finding: a token response with a token_type other than Bearer is accepted, and the token is handed to the app (RFC 6749 7.1, 5.1)"]
 async fn a_token_type_other_than_bearer_is_rejected() {
-    let rp = Rp::start(Opts::default()).await;
-    id_token_is_rejected(&rp, |b| b.token_type = "DPoP".into()).await;
+    for token_type in ["DPoP", "mac", "", "Bearer "] {
+        let rp = Rp::start(Opts::default()).await;
+        id_token_is_rejected(&rp, |b| b.token_type = token_type.into()).await;
+    }
+    // RFC 6749 5.1: the value is case insensitive.
+    for token_type in ["bearer", "BEARER"] {
+        let rp = Rp::start(Opts::default()).await;
+        rp.op.set(|b| b.token_type = token_type.into());
+        let mut b = Browser::new();
+        assert_eq!(
+            rp.login(&mut b, None).await.status,
+            StatusCode::SEE_OTHER,
+            "{token_type}"
+        );
+    }
 }
 
 // Discovery and configuration.

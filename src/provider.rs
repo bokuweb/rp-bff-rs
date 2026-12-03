@@ -11,7 +11,7 @@ use openidconnect::{
         CoreAuthDisplay, CoreClaimName, CoreClaimType, CoreClient, CoreClientAuthMethod,
         CoreGrantType, CoreIdToken, CoreIdTokenClaims, CoreJsonWebKey, CoreJsonWebKeySet,
         CoreJweContentEncryptionAlgorithm, CoreJweKeyManagementAlgorithm, CoreJwsSigningAlgorithm,
-        CoreResponseMode, CoreResponseType, CoreSubjectIdentifierType,
+        CoreResponseMode, CoreResponseType, CoreSubjectIdentifierType, CoreTokenType,
     },
     reqwest,
 };
@@ -72,6 +72,8 @@ pub enum ProviderError {
     Token(String),
     #[error("the token response has no ID token")]
     NoIdToken,
+    #[error("the token response has token_type {0:?}, not Bearer")]
+    TokenType(String),
     #[error("ID token: {0}")]
     IdToken(#[source] ClaimsVerificationError),
     #[error("fetching the JWKS: {0}")]
@@ -211,6 +213,14 @@ impl Provider {
             .request_async(&self.http)
             .await
             .map_err(|e| ProviderError::Token(e.to_string()))?;
+        // An access token of a type the app would not know to use, such as a
+        // DPoP-bound one, is not handed to it (RFC 6749 7.1). The type is
+        // lowercased before it gets here.
+        if *response.token_type() != CoreTokenType::Bearer {
+            return Err(ProviderError::TokenType(
+                response.token_type().as_ref().to_owned(),
+            ));
+        }
         let id_token = response.id_token().ok_or(ProviderError::NoIdToken)?.clone();
         Ok(Tokens {
             id_token,

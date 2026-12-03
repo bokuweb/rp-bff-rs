@@ -1042,3 +1042,70 @@ async fn an_app_reads_the_claims_and_only_a_live_access_token(mode) {
     assert_eq!(b.get(&rp.url("/token")).await.body, "none");
 }
 }
+
+// A name led by Unicode whitespace is no `__Host-` cookie to a browser, so a
+// sibling subdomain can set it; the RP must not read it as one either.
+async fn get_with_raw_cookie_header(url: &str, cookie: &str) -> (StatusCode, String, Vec<String>) {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let res = client
+        .get(url)
+        .header(
+            "cookie",
+            reqwest::header::HeaderValue::from_bytes(cookie.as_bytes()).unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    let status = res.status();
+    let set: Vec<String> = res
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap().to_owned())
+        .collect();
+    (status, res.text().await.unwrap(), set)
+}
+
+/// Whitespace a browser keeps in a cookie name (only SP and HTAB are trimmed),
+/// so a name starting with one of these is not a `__Host-` cookie to it.
+const UNICODE_WHITESPACE: [(&str, &str); 4] = [
+    ("U+00A0", "\u{a0}"),
+    ("U+3000", "\u{3000}"),
+    ("U+2003", "\u{2003}"),
+    ("U+0085", "\u{85}"),
+];
+
+both_modes! {
+async fn a_whitespace_prefixed_twin_of_the_session_cookie_is_not_a_session(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut attacker = Browser::new();
+    assert_eq!(rp.login(&mut attacker, None).await.status, StatusCode::SEE_OTHER);
+    for (label, ws) in UNICODE_WHITESPACE {
+        // The victim's browser holds only the twins the attacker planted.
+        let header = attacker
+            .cookies(&rp.base)
+            .into_iter()
+            .map(|(n, v)| format!("{ws}{n}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let (status, body, _) = get_with_raw_cookie_header(&rp.url("/auth/session"), &header).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{label}: {body}");
+    }
+}
+
+async fn a_whitespace_prefixed_twin_of_the_login_cookie_finishes_no_login(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    for (label, ws) in UNICODE_WHITESPACE {
+        // The attacker starts a login as themselves and keeps the callback unused.
+        let mut attacker = Browser::new();
+        let (login, callback) = rp.begin(&mut attacker, None).await;
+        let (name, value) = login_cookie(&login);
+        // The victim's browser has no __Host- cookie at all, only the twin.
+        let (status, _, set) = get_with_raw_cookie_header(&callback, &format!("{ws}{name}={value}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: victim was logged in as the attacker: {set:?}");
+    }
+}
+}

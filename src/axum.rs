@@ -22,24 +22,54 @@ use crate::{
 };
 
 /// The cookies the request carries, under their names exactly as sent.
-/// Nothing is percent-decoded: a browser stores `__%48ost-bff-session`
-/// without the `__Host-` rules (a sibling subdomain or a plain-http response
-/// can set it), so it must never read as `__Host-bff-session`.
+/// A browser applies the `__Host-` rules only to a name that starts with
+/// those bytes, so any other spelling that would read as one here is a
+/// cookie a sibling subdomain or a plain-http response can plant:
+/// - nothing is percent-decoded (`__%48ost-bff-session`);
+/// - only SP and HTAB are trimmed, as browsers do (RFC 6265 §5.2), never
+///   other Unicode whitespace (`\u{a0}__Host-bff-session`);
+/// - a name must be an ASCII token, and every name rp-bff reads is one.
 ///
-/// Read pair by pair from the bytes: a pair that is not UTF-8 or does not
-/// parse is skipped alone. Anything on the site can set such a cookie
-/// (`lang=日本語`), and dropping the whole header for it would log the user
-/// out and make logout clear nothing.
+/// Read pair by pair from the bytes: a pair that fails these rules is
+/// skipped alone. Anything on the site can set such a cookie (`lang=日本語`),
+/// and dropping the whole header for it would log the user out and make
+/// logout clear nothing.
 fn presented(headers: &HeaderMap) -> Presented {
     Presented::new(
         headers
             .get_all(header::COOKIE)
             .iter()
             .flat_map(|v| v.as_bytes().split(|&b| b == b';'))
-            .filter_map(|pair| std::str::from_utf8(pair).ok())
-            .filter_map(|pair| Cookie::parse(pair.trim()).ok())
-            .map(|c| (c.name().to_owned(), c.value().to_owned())),
+            .filter_map(cookie_pair),
     )
+}
+
+fn cookie_pair(pair: &[u8]) -> Option<(String, String)> {
+    let eq = pair.iter().position(|&b| b == b'=')?;
+    let name = strip_wsp(&pair[..eq]);
+    let value = strip_wsp(&pair[eq + 1..]);
+    let is_token = !name.is_empty()
+        && name
+            .iter()
+            .all(|&b| b.is_ascii_graphic() && !SEPARATORS.contains(&b));
+    if !is_token {
+        return None;
+    }
+    Some((
+        String::from_utf8(name.to_vec()).ok()?,
+        String::from_utf8(value.to_vec()).ok()?,
+    ))
+}
+
+/// RFC 2616 §2.2 separators, which a cookie name (a token) cannot hold.
+const SEPARATORS: &[u8] = b"()<>@,;:\\\"/[]?={} \t";
+
+/// Strips SP and HTAB only (RFC 6265 §5.2), not every ASCII whitespace.
+fn strip_wsp(b: &[u8]) -> &[u8] {
+    let wsp = |c: &u8| *c == b' ' || *c == b'\t';
+    let start = b.iter().position(|c| !wsp(c)).unwrap_or(b.len());
+    let end = b.iter().rposition(|c| !wsp(c)).map_or(start, |i| i + 1);
+    &b[start..end]
 }
 
 /// The `Set-Cookie` lines for the changes. A removal sends `Max-Age=0`.
@@ -251,4 +281,37 @@ async fn session(auth: AuthSession) -> Response {
     no_store(
         Json(serde_json::json!({ "sub": auth.sub(), "claims": auth.claims() })).into_response(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cookie_pair;
+
+    fn pair(raw: &str) -> Option<(String, String)> {
+        cookie_pair(raw.as_bytes())
+    }
+
+    #[test]
+    fn names_are_read_as_a_browser_stores_them() {
+        let host = |v: &str| Some(("__Host-bff-session".to_owned(), v.to_owned()));
+        // A browser trims SP and HTAB, so these are the real cookie.
+        assert_eq!(pair(" \t__Host-bff-session = id \t"), host("id"));
+        // Anything else a browser keeps in the name is another cookie,
+        // one that a sibling subdomain can set.
+        for twin in [
+            "\u{a0}__Host-bff-session=id",
+            "\u{3000}__Host-bff-session=id",
+            "__%48ost-bff-session=id",
+            "\u{b}__Host-bff-session=id",
+        ] {
+            let name = pair(twin).map(|(name, _)| name);
+            assert_ne!(name.as_deref(), Some("__Host-bff-session"), "{twin:?}");
+        }
+        assert_eq!(
+            pair("lang=日本語"),
+            Some(("lang".to_owned(), "日本語".to_owned()))
+        );
+        assert_eq!(pair("noequals"), None);
+        assert_eq!(pair("=value"), None);
+    }
 }

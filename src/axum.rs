@@ -25,14 +25,19 @@ use crate::{
 /// Nothing is percent-decoded: a browser stores `__%48ost-bff-session`
 /// without the `__Host-` rules (a sibling subdomain or a plain-http response
 /// can set it), so it must never read as `__Host-bff-session`.
+///
+/// Read pair by pair from the bytes: a pair that is not UTF-8 or does not
+/// parse is skipped alone. Anything on the site can set such a cookie
+/// (`lang=日本語`), and dropping the whole header for it would log the user
+/// out and make logout clear nothing.
 fn presented(headers: &HeaderMap) -> Presented {
     Presented::new(
         headers
             .get_all(header::COOKIE)
             .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(Cookie::split_parse)
-            .filter_map(Result::ok)
+            .flat_map(|v| v.as_bytes().split(|&b| b == b';'))
+            .filter_map(|pair| std::str::from_utf8(pair).ok())
+            .filter_map(|pair| Cookie::parse(pair.trim()).ok())
             .map(|c| (c.name().to_owned(), c.value().to_owned())),
     )
 }

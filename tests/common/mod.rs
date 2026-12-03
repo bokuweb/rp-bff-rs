@@ -582,6 +582,19 @@ impl Browser {
         }
     }
 
+    /// The `Cookie` header this browser sends to `url`, in jar order.
+    pub fn cookie_header(&self, url: &str) -> String {
+        self.jar
+            .get(&authority(url))
+            .map(|c| {
+                c.0.iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+            .unwrap_or_default()
+    }
+
     pub fn cookie(&self, url: &str, name: &str) -> Option<String> {
         self.jar.get(&authority(url))?.get(name).cloned()
     }
@@ -640,6 +653,33 @@ impl Browser {
         };
         self.apply(url, &resp);
         resp
+    }
+}
+
+/// A request whose `Cookie` header is exactly these bytes, which may hold
+/// any byte a browser sends (obs-text, or bytes that are not UTF-8).
+pub async fn raw_request(
+    method: reqwest::Method,
+    url: &str,
+    cookie: &[u8],
+    headers: &[(&str, &str)],
+) -> Resp {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let mut req = client.request(method, url).header(
+        header::COOKIE,
+        header::HeaderValue::from_bytes(cookie).unwrap(),
+    );
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let res = req.send().await.unwrap();
+    Resp {
+        status: res.status(),
+        headers: res.headers().clone(),
+        body: res.text().await.unwrap(),
     }
 }
 

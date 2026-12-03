@@ -698,3 +698,39 @@ async fn logout_from_another_origin_does_not_end_the_session() {
         );
     }
 }
+
+// The Cookie header (RFC 6265bis 5.6.4): one pair the RP cannot read hides
+// that pair only.
+
+both_modes! {
+async fn a_cookie_that_is_not_ascii_hides_no_other_cookie(mode) {
+    // `lang=日本語` is what the app's own script, or a sibling subdomain with
+    // `Domain=`, can set; `\xff` is not UTF-8 at all.
+    for neighbour in ["lang=日本語".as_bytes(), b"junk=\xff".as_slice()] {
+        let rp = Rp::start(Opts::mode(mode)).await;
+        let with = |b: &Browser| [b.cookie_header(&rp.base).as_bytes(), b"; ", neighbour].concat();
+
+        let mut b = Browser::new();
+        rp.login(&mut b, None).await;
+        let me = raw_request(reqwest::Method::GET, &rp.url("/me"), &with(&b), &[]).await;
+        assert_eq!(me.status, StatusCode::OK, "{mode:?} /me: {}", me.body);
+
+        let mut other = Browser::new();
+        let (_, callback) = rp.begin(&mut other, None).await;
+        let done = raw_request(reqwest::Method::GET, &callback, &with(&other), &[]).await;
+        assert_eq!(done.status, StatusCode::SEE_OTHER, "{mode:?} callback: {}", done.body);
+
+        let out = raw_request(reqwest::Method::POST, &rp.url("/auth/logout"), &with(&b), &[]).await;
+        assert_eq!(out.status, StatusCode::SEE_OTHER, "{mode:?} logout");
+        let session = out.set_cookie(mode.session_cookie());
+        assert!(
+            session.is_some_and(|c| c.contains("Max-Age=0")),
+            "{mode:?}: logout did not clear the session: {:?}",
+            out.set_cookies()
+        );
+        if mode == Mode::Store {
+            assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
+        }
+    }
+}
+}

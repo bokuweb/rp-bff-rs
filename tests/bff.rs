@@ -1,3 +1,4 @@
+#[macro_use]
 mod common;
 
 use std::{sync::Arc, time::Duration};
@@ -5,77 +6,6 @@ use std::{sync::Arc, time::Duration};
 use axum::http::StatusCode;
 use common::*;
 use rp_bff::{ClientAuth, CookieKeys, MemoryStore, SessionStore};
-use url::Url;
-
-const LOGIN_COOKIE_PREFIX: &str = "__Host-bff-login-";
-/// Every session cookie name, both modes: `__Host-bff-session`, `__Host-bff-sess.N`.
-const SESSION_COOKIE_PREFIX: &str = "__Host-bff-sess";
-
-fn query(url: &str) -> std::collections::HashMap<String, String> {
-    Url::parse(url)
-        .unwrap()
-        .query_pairs()
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect()
-}
-
-fn login_cookie_name(state: &str) -> String {
-    format!("{LOGIN_COOKIE_PREFIX}{}", &state[..8])
-}
-
-fn assert_cookie_attrs(line: &str) {
-    for attr in ["Path=/", "Secure", "HttpOnly", "SameSite=Lax"] {
-        assert!(line.split("; ").any(|a| a == attr), "{line} lacks {attr}");
-    }
-    assert!(!line.to_ascii_lowercase().contains("domain"), "{line}");
-}
-
-fn assert_generic_400(resp: &Resp) {
-    assert_eq!(resp.status, StatusCode::BAD_REQUEST, "body: {}", resp.body);
-    assert!(
-        resp.set_cookies()
-            .iter()
-            .filter(|c| c.starts_with(SESSION_COOKIE_PREFIX))
-            .all(|c| c.contains("Max-Age=0")),
-        "a failed callback must not create a session: {:?}",
-        resp.set_cookies()
-    );
-}
-
-/// Names that a browser does not treat as `__Host-` (so a sibling subdomain or
-/// a plain-http response can set them) but that percent-decode to `name`.
-fn encoded_twins(name: &str) -> [String; 2] {
-    [
-        name.replacen("__Host", "__%48ost", 1),
-        name.replacen("__", "%5F%5F", 1),
-    ]
-}
-
-async fn session_status(rp: &Rp, b: &mut Browser) -> StatusCode {
-    b.get(&rp.url("/auth/session")).await.status
-}
-
-/// Runs each test once per storage mode, as `<name>::store` and
-/// `<name>::cookie`, so a failure names the mode.
-macro_rules! both_modes {
-    ($(async fn $name:ident($mode:ident) $body:block)*) => {$(
-        mod $name {
-            use super::*;
-
-            async fn run($mode: Mode) $body
-
-            #[tokio::test]
-            async fn store() {
-                run(Mode::Store).await
-            }
-
-            #[tokio::test]
-            async fn cookie() {
-                run(Mode::Cookie).await
-            }
-        }
-    )*};
-}
 
 both_modes! {
 async fn happy_path(mode) {
@@ -383,7 +313,7 @@ async fn login_survives_key_rotation(mode) {
 
 async fn expired_session_is_rejected(mode) {
     let rp = Rp::start(Opts {
-        session_ttl: Duration::from_millis(600),
+        session_ttl: Some(Duration::from_millis(600)),
         ..Opts::mode(mode)
     })
     .await;
@@ -397,7 +327,7 @@ async fn expired_session_is_rejected(mode) {
 
 async fn expired_login_is_rejected(mode) {
     let rp = Rp::start(Opts {
-        login_ttl: Duration::from_millis(300),
+        login_ttl: Some(Duration::from_millis(300)),
         ..Opts::mode(mode)
     })
     .await;

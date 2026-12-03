@@ -18,16 +18,13 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::session::{LoginSecret, LoginState, PendingLogin, UnixMillis};
 
 pub(crate) const SESSION_COOKIE: &str = "__Host-bff-session";
-/// The names a login cookie can have. A login takes one of these slots, so a
-/// browser never holds more than three login cookies, however many logins
-/// start at once. Any page can send the browser to `/auth/login`, and
+const LOGIN_COOKIE_PREFIX: &str = "__Host-bff-login-";
+const LOGIN_COOKIE_ID_LEN: usize = 8;
+/// A login that starts leaves at most this many login cookies in the browser,
+/// its own included. Any page can send the browser to `/auth/login`, and
 /// without a bound the cookies would grow the request header until proxies
 /// refuse every request.
-const LOGIN_SLOTS: [&str; 3] = [
-    "__Host-bff-login-0",
-    "__Host-bff-login-1",
-    "__Host-bff-login-2",
-];
+const MAX_LOGINS: usize = 3;
 
 /// The sealed session is one logical cookie split over `<this>.0`, `.1`, …
 /// This is also the name part of its AAD, so every chunk set opens under one
@@ -200,8 +197,7 @@ pub(crate) struct SealedLogin {
 /// The state picks the login the response is for; the secret, which no URL
 /// carries, is what the store keys it by (hashed), so a cookie built from an
 /// intercepted callback URL finds nothing. `expires_at` only orders the
-/// slots: a browser keeps a replaced cookie's creation time (RFC 6265 5.3),
-/// so the order it sends them in is not their age.
+/// login cookies when a new login drops the oldest.
 pub(crate) struct LoginTicket {
     pub state: LoginState,
     pub secret: LoginSecret,
@@ -228,29 +224,43 @@ impl LoginTicket {
     }
 }
 
-/// The slot a new login takes: the first one with no readable login cookie,
-/// or else the one whose login expires first. `expires_at(slot, value)` reads
-/// a presented cookie. A login still in flight in the slot taken is lost,
-/// which is the price of the bound.
-pub(crate) fn pick_login_slot(
-    presented: &Presented,
-    expires_at: impl Fn(&str, &str) -> Option<UnixMillis>,
-) -> &'static str {
-    let read = LOGIN_SLOTS.map(|slot| presented.get(slot).and_then(|v| expires_at(slot, v)));
-    let slot = match read.iter().position(Option::is_none) {
-        Some(free) => free,
-        None => (0..LOGIN_SLOTS.len())
-            .min_by_key(|&i| read[i])
-            .expect("there are slots"),
-    };
-    LOGIN_SLOTS[slot]
+/// One cookie per login, named after its `state`, so two logins in one
+/// browser never overwrite each other, even when they start at once. Returns
+/// `None` for anything that is not state-like, so junk in the query never
+/// becomes a cookie name.
+pub(crate) fn login_cookie_name(state: &str) -> Option<String> {
+    let id = state.get(..LOGIN_COOKIE_ID_LEN)?;
+    id.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        .then(|| format!("{LOGIN_COOKIE_PREFIX}{id}"))
 }
 
-/// The login cookies the browser sent, as (slot, value).
-pub(crate) fn login_cookies(presented: &Presented) -> impl Iterator<Item = (&'static str, &str)> {
-    LOGIN_SLOTS
+/// The login cookies to remove when a login starts, so that with the new one
+/// the browser holds at most `MAX_LOGINS`. `expires_at(name, value)` reads a
+/// presented cookie, `None` meaning unreadable; those always go, and of the
+/// rest the ones expiring first, ties going by the order sent.
+///
+/// Logins that start at once each see the same cookies and each add their
+/// own, so they can leave more than `MAX_LOGINS` until the next login starts.
+pub(crate) fn stale_logins(
+    presented: &Presented,
+    expires_at: impl Fn(&str, &str) -> Option<UnixMillis>,
+) -> Vec<CookieChange> {
+    let mut readable = Vec::new();
+    let mut stale = Vec::new();
+    for (sent, (name, value)) in presented.logins().enumerate() {
+        match expires_at(name, value) {
+            Some(at) => readable.push(((at, sent), name)),
+            None => stale.push(name),
+        }
+    }
+    readable.sort_by_key(|&(age, _)| age);
+    let excess = readable.len().saturating_sub(MAX_LOGINS - 1);
+    stale.extend(readable[..excess].iter().map(|&(_, name)| name));
+    stale
         .into_iter()
-        .filter_map(|slot| Some((slot, presented.get(slot)?)))
+        .map(|name| CookieChange::Remove(name.to_owned()))
+        .collect()
 }
 
 /// The cookies the browser sent.
@@ -266,6 +276,14 @@ impl Presented {
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, v)| v.as_str())
+    }
+
+    /// The login cookies present, as (name, value), in the order sent.
+    fn logins(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0
+            .iter()
+            .filter(|(n, _)| n.starts_with(LOGIN_COOKIE_PREFIX))
+            .map(|(n, v)| (n.as_str(), v.as_str()))
     }
 
     /// The session chunks present, as (index, value).
@@ -595,37 +613,37 @@ mod tests {
     }
 
     #[test]
-    fn a_new_login_takes_a_free_slot_else_the_one_expiring_first() {
+    fn a_new_login_keeps_the_two_expiring_last_and_drops_the_unreadable() {
+        let browser = presented(&[
+            ("__Host-bff-login-aaaaaaaa", "3"),
+            ("__Host-bff-login-bbbbbbbb", "junk"),
+            ("__Host-bff-login-cccccccc", "1"),
+            ("__Host-bff-session", "s"),
+            ("__Host-bff-login-dddddddd", "2"),
+            ("__Host-bff-login-eeeeeeee", "2"),
+        ]);
         let expires = |_: &str, v: &str| v.parse::<u64>().ok().map(UnixMillis);
-        let pick = |cookies: &[(&str, &str)]| pick_login_slot(&presented(cookies), expires);
-        assert_eq!(pick(&[]), "__Host-bff-login-0");
         assert_eq!(
-            pick(&[("__Host-bff-login-0", "5"), ("__Host-bff-login-2", "1")]),
-            "__Host-bff-login-1"
+            removed(&stale_logins(&browser, expires)),
+            [
+                "__Host-bff-login-bbbbbbbb",
+                "__Host-bff-login-cccccccc",
+                "__Host-bff-login-dddddddd"
+            ]
         );
-        // An unreadable cookie leaves its slot free.
+        let two = presented(&[("__Host-bff-login-a", "1"), ("__Host-bff-login-b", "2")]);
+        assert_eq!(removed(&stale_logins(&two, expires)), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn login_cookie_names_come_from_state_like_strings_only() {
         assert_eq!(
-            pick(&[
-                ("__Host-bff-login-0", "5"),
-                ("__Host-bff-login-1", "junk"),
-                ("__Host-bff-login-2", "1"),
-            ]),
-            "__Host-bff-login-1"
+            login_cookie_name("abcdefgh-rest").as_deref(),
+            Some("__Host-bff-login-abcdefgh")
         );
-        // Not the order sent: a replaced cookie keeps its place in it.
-        assert_eq!(
-            pick(&[
-                ("__Host-bff-login-0", "9"),
-                ("__Host-bff-login-1", "3"),
-                ("__Host-bff-login-2", "7"),
-            ]),
-            "__Host-bff-login-1"
-        );
-        // Other names under the prefix are not slots.
-        assert_eq!(
-            pick(&[("__Host-bff-login-3", "1"), ("__Host-bff-login-00", "1")]),
-            "__Host-bff-login-0"
-        );
+        assert_eq!(login_cookie_name("short"), None);
+        assert_eq!(login_cookie_name("a;b=c d-rest"), None);
+        assert_eq!(login_cookie_name("abcdefg\u{e9}"), None);
     }
 
     #[test]

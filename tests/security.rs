@@ -142,9 +142,9 @@ async fn login_callback_and_logout_responses_are_bare_and_not_cached(mode) {
 async fn every_set_cookie_line_keeps_the_host_prefix_rules_and_names_each_cookie_once(mode) {
     let rp = Rp::start(Opts::mode(mode)).await;
     let mut b = Browser::new();
-    // A junk login cookie in a slot, and a big then small session, make the
-    // responses replace and remove cookies too.
-    b.set_cookie(&rp.base, "__Host-bff-login-0", "junk");
+    // A junk login cookie and a big then small session make the responses
+    // carry removals too.
+    b.set_cookie(&rp.base, &format!("{LOGIN_COOKIE_PREFIX}junkjunk"), "junk");
     rp.op.set(|x| x.id_token_padding = 6000);
     let (login, callback_url) = rp.begin(&mut b, None).await;
     let callback = b.get(&callback_url).await;
@@ -1003,28 +1003,43 @@ async fn an_intercepted_callback_url_is_not_redeemed_by_another_browser(mode) {
 }
 
 both_modes! {
-async fn concurrent_logins_leave_at_most_three_login_cookies(mode) {
-    // A page can start many logins at once: each request leaves before any
-    // response comes back, so every one sees the same cookies.
+async fn concurrent_logins_each_keep_their_cookie_until_the_next_login(mode) {
+    // The bound of three is kept when a login starts, from the cookies its
+    // request carries. Logins started at once (two tabs restored together)
+    // each see the same cookies, so each keeps its own and all can finish.
+    // Accepted: starting them at once takes a same-origin script, which can
+    // set cookies itself. The next login brings the browser back to three.
     let rp = Rp::start(Opts::mode(mode)).await;
     let mut b = Browser::new();
-    let url = rp.login_url(Some(&format!("/{}", "\"".repeat(511))));
     let mut runs = tokio::task::JoinSet::new();
-    for _ in 0..100 {
-        let (mut sent, url) = (b.clone(), url.clone());
+    for i in 0..5 {
+        let (mut sent, url) = (b.clone(), rp.login_url(Some(&format!("/{i}"))));
         runs.spawn(async move { sent.get(&url).await });
     }
-    while let Some(login) = runs.join_next().await {
-        b.apply(&rp.base, &login.unwrap());
+    let logins = runs.join_all().await;
+    for login in &logins {
+        b.apply(&rp.base, login);
     }
-    let cookies = b.cookies(&rp.base);
-    let logins = cookies
-        .iter()
-        .filter(|(name, _)| name.starts_with(LOGIN_COOKIE_PREFIX))
-        .count();
-    assert!(logins <= 3, "{mode:?}: {logins} login cookies");
-    let header: usize = cookies.iter().map(|(n, v)| n.len() + v.len() + 2).sum();
-    assert!(header <= 3 * 4096, "{mode:?}: a {header} byte Cookie header");
+    let count = |b: &Browser| {
+        b.cookies(&rp.base)
+            .iter()
+            .filter(|(name, _)| name.starts_with(LOGIN_COOKIE_PREFIX))
+            .count()
+    };
+    assert_eq!(count(&b), 5, "{mode:?}");
+
+    let mut finished = b.clone();
+    let mut landed = HashSet::new();
+    for login in &logins {
+        let callback = finished.get(&login.location()).await.location();
+        let done = finished.get(&callback).await;
+        assert_eq!(done.status, StatusCode::SEE_OTHER, "{mode:?}: {}", done.body);
+        landed.insert(done.location());
+    }
+    assert_eq!(landed.len(), 5, "{mode:?}: {landed:?}");
+
+    rp.begin(&mut b, None).await;
+    assert_eq!(count(&b), 3, "{mode:?}");
 }
 }
 

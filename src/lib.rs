@@ -124,10 +124,12 @@ impl<E: Into<Failure>> From<E> for CallbackError {
     }
 }
 
-/// A login that has started: the slot its cookie takes, and what it holds.
+/// A login that has started: its cookie, and the older login cookies to
+/// remove.
 pub(crate) struct StartedLogin {
-    pub cookie_name: &'static str,
+    pub cookie_name: String,
     pub cookie_value: String,
+    pub stale: Vec<CookieChange>,
 }
 
 /// A login that has finished: the cookies to change, and where to go next.
@@ -183,7 +185,9 @@ impl Bff {
             return_to,
             expires_at: UnixMillis::now().after(config.login_ttl),
         };
-        let (cookie_name, cookie_value) = match storage {
+        let cookie_name =
+            cookie::login_cookie_name(state.as_str()).expect("a generated state is state-like");
+        let (cookie_value, stale) = match storage {
             Storage::Store(store) => {
                 let ticket = LoginTicket {
                     state,
@@ -193,19 +197,23 @@ impl Bff {
                 store
                     .put_login(&LoginKey::of(&ticket.secret), login)
                     .await?;
-                let slot = cookie::pick_login_slot(presented, |_, value| {
-                    LoginTicket::parse(value).map(|t| t.expires_at)
+                let stale = cookie::stale_logins(presented, |name, value| {
+                    LoginTicket::parse(value)
+                        .filter(|t| {
+                            cookie::login_cookie_name(t.state.as_str()).as_deref() == Some(name)
+                        })
+                        .map(|t| t.expires_at)
                 });
-                (slot, ticket.encode())
+                (ticket.encode(), stale)
             }
             Storage::Cookie(keys) => {
-                let aad = |slot: &str| cookie::aad(&config.issuer, &config.client_id, slot);
-                let slot = cookie::pick_login_slot(presented, |slot, value| {
-                    cookie::open::<SealedLogin>(keys, &aad(slot), value).map(|s| s.login.expires_at)
-                });
+                let aad = |name: &str| cookie::aad(&config.issuer, &config.client_id, name);
                 let state = state.as_str().to_owned();
-                let sealed = cookie::seal(keys, &aad(slot), &SealedLogin { state, login })?;
-                (slot, sealed)
+                let sealed = cookie::seal(keys, &aad(&cookie_name), &SealedLogin { state, login })?;
+                let stale = cookie::stale_logins(presented, |name, value| {
+                    cookie::open::<SealedLogin>(keys, &aad(name), value).map(|s| s.login.expires_at)
+                });
+                (sealed, stale)
             }
         };
         Ok((
@@ -213,6 +221,7 @@ impl Bff {
             StartedLogin {
                 cookie_name,
                 cookie_value,
+                stale,
             },
         ))
     }
@@ -233,11 +242,14 @@ impl Bff {
         } = &*self.inner;
 
         let now = UnixMillis::now();
-        let sent = cookie::login_cookies(presented);
-        let (slot, login) = match storage {
+        let login_cookie_name = query.state.as_deref().and_then(cookie::login_cookie_name);
+        let login_cookie = login_cookie_name
+            .as_deref()
+            .and_then(|name| Some((name, presented.get(name)?)));
+        let login = match storage {
             Storage::Store(store) => {
-                let (slot, ticket) = flow::find_login(
-                    sent.map(|(slot, value)| (slot, LoginTicket::parse(value))),
+                let ticket = flow::match_login(
+                    login_cookie.map(|(_, value)| LoginTicket::parse(value)),
                     |t| t.state.as_str(),
                     query.state.as_deref(),
                 )?;
@@ -251,18 +263,18 @@ impl Bff {
                     }
                     login => login,
                 };
-                (slot, flow::accept_login(login, now)?)
+                flow::accept_login(login, now)?
             }
             Storage::Cookie(keys) => {
-                let (slot, sealed) = flow::find_login(
-                    sent.map(|(slot, value)| {
-                        let aad = cookie::aad(&config.issuer, &config.client_id, slot);
-                        (slot, cookie::open::<SealedLogin>(keys, &aad, value))
+                let sealed = flow::match_login(
+                    login_cookie.map(|(name, value)| {
+                        let aad = cookie::aad(&config.issuer, &config.client_id, name);
+                        cookie::open::<SealedLogin>(keys, &aad, value)
                     }),
                     |s| s.state.as_str(),
                     query.state.as_deref(),
                 )?;
-                (slot, flow::accept_login(Some(sealed.login), now)?)
+                flow::accept_login(Some(sealed.login), now)?
             }
         };
         let code = flow::check_response(query, provider.issuer(), provider.iss_param_supported())?;
@@ -319,7 +331,7 @@ impl Bff {
             }
         };
         // Only this login's cookie goes; other logins in flight keep theirs.
-        cookies.push(CookieChange::Remove(slot.to_owned()));
+        cookies.extend(login_cookie_name.map(CookieChange::Remove));
         Ok(FinishedLogin {
             cookies,
             return_to: login.return_to,

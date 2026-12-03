@@ -33,7 +33,7 @@ AuthSession           … アプリのハンドラが使う extractor。セッ�
 | `PendingLogin` | `deployment`（issuer と client_id）、`nonce`、`pkce_verifier`、`return_to`、`expires_at` | store に、login Cookie の secret の SHA-256（`LoginKey`）をキーにして置く。既定 10 分。callback で取り出すと同時に消す（1 回限り） |
 | `Session` | `deployment`（issuer と client_id）、`sub`、ID token の claims、ID token の生の文字列（ログアウトの `id_token_hint` 用）、access token とその期限、`expires_at` | store に `SessionId` をキーにして置く。既定 8 時間 |
 | `SessionId` | 32 バイトの乱数を base64url にしたもの | Cookie `__Host-bff-session` |
-| login Cookie | `<state>.<secret>.<expires_at>`。secret は 32 バイトの乱数で、URL に出ない。callback の URL（code、state、iss）が漏れても、secret を持たないブラウザは store の `PendingLogin` を引けず、PKCE の verifier を使えない | Cookie `__Host-bff-login-0`、`-1`、`-2` のどれか（枠）。`Max-Age` は `login_ttl`（途中で放置されたものは期限で消える）。ログインを始めたブラウザと callback を結び付ける（login CSRF 対策）。1 つのブラウザで 3 つまでのログインを同時に進めても、互いを上書きしない。新しいログインは、読める login Cookie の無い枠を取り、無ければいちばん早く期限の来る枠を上書きする（どのページからでも `/auth/login` へ送れるので、上限が無いと Cookie ヘッダーがプロキシに断られる大きさまで育つ。名前が 3 つしか無いので、同時にいくつ始めても 3 つを超えない）。古さは値の `expires_at`（`Storage::Cookie` では封じた `expires_at`）で決める。ブラウザは上書きした Cookie に元の作成時刻を残す（RFC 6265 5.3）ので、送ってくる順は古さにならない。同時に始めた 2 つのログインが同じ枠を取ると、先に始めた方は callback で 400 になる |
+| login Cookie | `<state>.<secret>.<expires_at>`。secret は 32 バイトの乱数で、URL に出ない。callback の URL（code、state、iss）が漏れても、secret を持たないブラウザは store の `PendingLogin` を引けず、PKCE の verifier を使えない | Cookie `__Host-bff-login-<state の先頭 8 文字>`。ログインごとに 1 つ作り、`Max-Age` は `login_ttl`（途中で放置されたものは期限で消える）。ログインを始めたブラウザと callback を結び付ける（login CSRF 対策）。1 つのブラウザで複数のログインを同時に進めても、同時に始めても、互いを上書きしない。ただし、ログインを始めるときに残すのは新しいものを含めて 3 つまでで、期限の早いものから消す（どのページからでも `/auth/login` へ送れるので、上限が無いと Cookie ヘッダーがプロキシに断られる大きさまで育つ）。古さは値の `expires_at`（`Storage::Cookie` では封じた `expires_at`）で決め、同じなら送ってきた順で決める。読めない login Cookie と、中の `state` が名前と合わない login Cookie は数に入れずに消す。同時に始めたログインはどれも同じ Cookie を見るので、それぞれが自分の Cookie を足し、次のログインまで 3 つを超えうる。これは受け入れている（同時に始められるのは同じオリジンのスクリプトだけで、それは自分で Cookie を置ける。docs/security.md の §6.1 の行） |
 | `ReturnTo` | ログイン後に戻るパス。`/` で始まり、`//` や `/\` で始まらない、512 バイトまでのものだけ。JSON にすると `"` と `\` は 2 倍になるが、それでも `Storage::Cookie` の login Cookie は 4096 バイトに収まる | `PendingLogin` の中 |
 
 1 つの store を、issuer か client_id が違う複数の RP で共有してもかまいません。コアは、`deployment` が自分のものでない `PendingLogin` と `Session` を無いものとして扱い（callback は 400、保護された route は 401）、消しません。取り出してしまった `PendingLogin` は store に戻します。ログアウトや、ログインで前のセッションを置き換えるときも、自分のものでないセッションは消しません。同じホストの別のポートで動く RP には、ブラウザが同じ Cookie を送るので、これが無いと別の client の access token を渡してしまいます。
@@ -50,7 +50,7 @@ store を使わず、store に置くはずのものを AES-256-GCM で暗号化�
 
 | 何 | Cookie |
 |---|---|
-| `{state, PendingLogin}` | login Cookie（枠は同じ）。AAD には枠の名前を入れる。callback で開き、`state` を query と定数時間で比べ、`expires_at` を確かめてから、その Cookie を消す。store は使わない |
+| `{state, PendingLogin}` | login Cookie（名前は同じ）。AAD には login Cookie の名前を入れる。callback で開き、`state` を query と定数時間で比べ、`expires_at` を確かめてから、その Cookie を消す。store は使わない |
 | `Session` | `__Host-bff-sess.0`、`.1`、…。`<n>.` を先頭に付けた暗号化の値を 3800 バイトずつに分ける（最大 4 個）。書くときは、ブラウザが持っている古い上位の chunk を消す。読むときは `.0` の `n` 個だけを結合し、欠けていれば拒む。それより上の chunk は無視する。AAD は chunk の番号を除いた `__Host-bff-sess` に issuer と client_id を足したもの |
 | ログアウト | 開いたセッションの ID token を `id_token_hint` にし、ブラウザが送ってきた chunk を全部消す |
 
@@ -60,7 +60,7 @@ store を使わず、store に置くはずのものを AES-256-GCM で暗号化�
 
 1. `GET /auth/login?return_to=/x`：`state`、`nonce`、PKCE を作り、`PendingLogin` を store に置き（`Storage::Cookie` では login Cookie に封じ）、そのログインの login Cookie を付けて OP の authorize へ 303 で送る
 2. `GET <callback>?code&state&iss`：
-   1. ブラウザが送った login Cookie のうち、中の `state` が query の `state` と一致するものを選ぶ（定数時間で比べる）。無いなら 400
+   1. query の `state` の先頭 8 文字から login Cookie を選び、その中の `state` と query の `state` を定数時間で比べる。無い・違うなら 400
    2. login Cookie の secret の SHA-256 をキーに、`PendingLogin` を store から取り出して消す。無い・期限切れなら 400（使い回しの拒否。secret を知らないブラウザもここで止まり、ほかのブラウザのログインは消えない）。`Storage::Cookie` では、login Cookie を開いて `PendingLogin` を取り出す。開けなければ 400。使い回しは、成功した callback でブラウザの login Cookie が消えることと、OP の code が 1 回限りであることで止める
    3. `error` が来ていたら 400
    4. `iss` があれば issuer と完全一致を求める。無い場合、discovery が `authorization_response_iss_parameter_supported: true` を出していれば 400

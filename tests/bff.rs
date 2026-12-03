@@ -27,7 +27,11 @@ async fn happy_path(mode) {
     assert!(!q["code_challenge"].is_empty());
 
     let (login_cookie_name, _) = login_cookie(&login);
-    assert_eq!(login_cookie_name, "__Host-bff-login-0", "the first free slot");
+    assert_eq!(
+        login_cookie_name,
+        format!("{LOGIN_COOKIE_PREFIX}{}", &q["state"][..8]),
+        "one cookie per login, named after its state"
+    );
     let login_cookie = login.set_cookie(&login_cookie_name).expect("login cookie");
     match mode {
         Mode::Store => {
@@ -135,17 +139,18 @@ async fn state_in_query_must_match_login_cookie(mode) {
     // state) to the victim, whose browser holds a different login cookie.
     let rp = Rp::start(Opts::mode(mode)).await;
     let mut victim = Browser::new();
-    rp.begin(&mut victim, None).await;
+    let (victim_login, _) = rp.begin(&mut victim, None).await;
     let mut attacker = Browser::new();
     let (attacker_login, attacker_callback) = rp.begin(&mut attacker, None).await;
 
     let resp = victim.get(&attacker_callback).await;
     assert_generic_400(&resp);
 
-    // Nor does a cookie in another slot that holds only the attacker's
-    // state.
-    let attacker_state = query(&attacker_login.location())["state"].clone();
-    victim.set_cookie(&rp.base, "__Host-bff-login-1", &attacker_state);
+    // A cookie under the attacker's login's name but holding the victim's
+    // login is refused too.
+    let (attacker_name, _) = login_cookie(&attacker_login);
+    let (_, victim_value) = login_cookie(&victim_login);
+    victim.set_cookie(&rp.base, &attacker_name, &victim_value);
     assert_generic_400(&victim.get(&attacker_callback).await);
     assert_eq!(
         session_status(&rp, &mut victim).await,
@@ -173,6 +178,27 @@ async fn two_logins_in_one_browser_both_complete(mode) {
     assert_eq!(resp.status, StatusCode::SEE_OTHER, "body: {}", resp.body);
     assert_eq!(resp.location(), "/two");
     assert_eq!(session_status(&rp, &mut b).await, StatusCode::OK);
+}
+
+async fn two_logins_started_at_once_both_complete(mode) {
+    // Two tabs restored together: both requests leave with the same cookies,
+    // before either response comes back.
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    let (mut tab1, mut tab2) = (b.clone(), b.clone());
+    let (u1, u2) = (rp.login_url(Some("/one")), rp.login_url(Some("/two")));
+    let (l1, l2) = tokio::join!(tab1.get(&u1), tab2.get(&u2));
+    b.apply(&rp.base, &l1);
+    b.apply(&rp.base, &l2);
+    let first = b.get(&l1.location()).await.location();
+    let second = b.get(&l2.location()).await.location();
+
+    let resp = b.get(&first).await;
+    assert_eq!(resp.status, StatusCode::SEE_OTHER, "body: {}", resp.body);
+    assert_eq!(resp.location(), "/one");
+    let resp = b.get(&second).await;
+    assert_eq!(resp.status, StatusCode::SEE_OTHER, "body: {}", resp.body);
+    assert_eq!(resp.location(), "/two");
 }
 
 async fn finishing_one_login_clears_only_its_own_cookie(mode) {
@@ -465,13 +491,25 @@ async fn repeated_logins_keep_only_the_newest_three_login_cookies(mode) {
     assert_generic_400(&b.get(&callbacks[6]).await);
 }
 
-async fn an_unreadable_login_cookie_leaves_its_slot_free(mode) {
+async fn starting_a_login_removes_unreadable_login_cookies(mode) {
     let rp = Rp::start(Opts::mode(mode)).await;
     let mut b = Browser::new();
-    rp.begin(&mut b, None).await;
-    b.set_cookie(&rp.base, "__Host-bff-login-1", "junk");
     let (login, callback) = rp.begin(&mut b, None).await;
-    assert_eq!(login_cookie(&login).0, "__Host-bff-login-1", "{:?}", login.set_cookies());
+    let (_, value) = login_cookie(&login);
+    // Junk, and a real login's cookie under a name that is not its own.
+    let junk = format!("{LOGIN_COOKIE_PREFIX}junkjunk");
+    let moved = format!("{LOGIN_COOKIE_PREFIX}movedmvd");
+    b.set_cookie(&rp.base, &junk, "junk");
+    b.set_cookie(&rp.base, &moved, &value);
+    let next = b.get(&rp.login_url(None)).await;
+    assert_eq!(next.status, StatusCode::SEE_OTHER);
+    for name in [&junk, &moved] {
+        assert!(
+            next.set_cookie(name).is_some_and(|c| c.contains("Max-Age=0")),
+            "{name}: {:?}",
+            next.set_cookies()
+        );
+    }
     assert_eq!(b.get(&callback).await.status, StatusCode::SEE_OTHER);
 }
 

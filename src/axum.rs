@@ -215,9 +215,12 @@ async fn login(
         .map_or_else(ReturnTo::root, |r| ReturnTo::parse(&r));
     match bff.start_login(&presented(&headers), return_to).await {
         Ok((url, started)) => {
-            let cookie = login_cookie(started.cookie_name, started.cookie_value, bff.login_ttl());
+            let cookie = login_cookie(&started.cookie_name, started.cookie_value, bff.login_ttl());
+            // The removals first: should one share the new cookie's name, the
+            // new cookie is the line the browser applies last.
             no_store(
                 (
+                    set_cookies(started.stale),
                     AppendHeaders([(header::SET_COOKIE, cookie.to_string())]),
                     Redirect::to(url.as_str()),
                 )

@@ -39,10 +39,10 @@ impl fmt::Display for Rejection {
         match self {
             Self::NoLoginCookie => f.write_str("no login cookie"),
             Self::UnreadableLoginCookie => f.write_str(
-                "no login cookie reads (tampered, copied, or sealed with a retired key)",
+                "the login cookie does not read (tampered, copied, or sealed with a retired key)",
             ),
             Self::NoState => f.write_str("no state in the response"),
-            Self::StateMismatch => f.write_str("state matches no login cookie"),
+            Self::StateMismatch => f.write_str("state does not match the login cookie"),
             Self::UnknownLogin => {
                 f.write_str("no pending login for this state (reused or never started)")
             }
@@ -57,30 +57,22 @@ impl fmt::Display for Rejection {
     }
 }
 
-/// The browser that finishes the login must be the one that started it:
-/// of the login cookies it sent, as (slot, what the cookie read to, `None` if
-/// it did not open or parse), the one whose state is the query's. States are
-/// compared in constant time.
-pub fn find_login<'a, T>(
-    cookies: impl IntoIterator<Item = (&'a str, Option<T>)>,
+/// The browser that finishes the login must be the one that started it: the
+/// login cookie the query's state names, as what it read to (`None` if it did
+/// not open or parse), must hold that state. Compared in constant time.
+pub fn match_login<T>(
+    cookie: Option<Option<T>>,
     state_of: impl Fn(&T) -> &str,
     query: Option<&str>,
-) -> Result<(&'a str, T), Rejection> {
+) -> Result<T, Rejection> {
     let query = query.ok_or(Rejection::NoState)?;
-    let (mut sent, mut read) = (false, false);
-    for (slot, cookie) in cookies {
-        sent = true;
-        let Some(cookie) = cookie else { continue };
-        read = true;
-        if bool::from(state_of(&cookie).as_bytes().ct_eq(query.as_bytes())) {
-            return Ok((slot, cookie));
-        }
+    let cookie = cookie
+        .ok_or(Rejection::NoLoginCookie)?
+        .ok_or(Rejection::UnreadableLoginCookie)?;
+    if !bool::from(state_of(&cookie).as_bytes().ct_eq(query.as_bytes())) {
+        return Err(Rejection::StateMismatch);
     }
-    Err(match (sent, read) {
-        (false, _) => Rejection::NoLoginCookie,
-        (true, false) => Rejection::UnreadableLoginCookie,
-        (true, true) => Rejection::StateMismatch,
-    })
+    Ok(cookie)
 }
 
 /// What `take_login` returned must exist and still be within its TTL.
@@ -152,23 +144,22 @@ mod tests {
     }
 
     #[test]
-    fn the_login_is_the_cookie_whose_state_is_the_querys() {
-        let cookies = || [("a", Some("s1")), ("b", None), ("c", Some("s2"))];
-        let find = |cookies, query| find_login(cookies, |s: &&str| s, query);
-        assert_eq!(find(cookies().to_vec(), Some("s2")), Ok(("c", "s2")));
+    fn the_login_cookie_must_hold_the_querys_state() {
+        let check = |cookie, query| match_login(cookie, |s: &&str| s, query);
+        assert_eq!(check(Some(Some("s1")), Some("s1")), Ok("s1"));
         assert_eq!(
-            find(cookies().to_vec(), Some("s3")),
+            check(Some(Some("s2")), Some("s1")),
             Err(Rejection::StateMismatch)
         );
-        assert_eq!(find(cookies().to_vec(), None), Err(Rejection::NoState));
-        assert_eq!(find(vec![], Some("s1")), Err(Rejection::NoLoginCookie));
+        assert_eq!(check(Some(Some("s1")), None), Err(Rejection::NoState));
+        assert_eq!(check(None, Some("s1")), Err(Rejection::NoLoginCookie));
         assert_eq!(
-            find(vec![("b", None)], Some("s1")),
+            check(Some(None), Some("s1")),
             Err(Rejection::UnreadableLoginCookie)
         );
         // A prefix of the state is not the state.
         assert_eq!(
-            find(vec![("a", Some("s"))], Some("s1")),
+            check(Some(Some("s")), Some("s1")),
             Err(Rejection::StateMismatch)
         );
     }

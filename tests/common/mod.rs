@@ -18,7 +18,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use jsonwebtoken::{Algorithm, EncodingKey};
 use rp_bff::{
     AuthSession, Bff, ClientAuth, Config, CookieKeys, MemoryStore, SessionStore, Storage,
 };
@@ -62,6 +62,17 @@ pub enum IssParam {
     Omit,
 }
 
+/// How the fake OP signs the ID token.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Signer {
+    /// RS256 with `Behavior::signing_key`.
+    Rsa,
+    /// HS256 keyed with the client secret: the alg-confusion forgery.
+    ClientSecret,
+    /// `alg: none` and an empty signature.
+    Unsigned,
+}
+
 #[derive(Clone)]
 pub struct Behavior {
     /// What the authorize endpoint puts in the `iss` parameter.
@@ -82,6 +93,22 @@ pub struct Behavior {
     pub access_token_ttl: u64,
     /// The `sub` of the ID token.
     pub sub: String,
+    /// Merged into the discovery document; a `null` removes the key.
+    pub discovery_patch: serde_json::Value,
+    /// Merged into the ID token's claims; a `null` removes the claim.
+    pub claims_patch: serde_json::Value,
+    /// Merged into the ID token's JOSE header; a `null` removes the field.
+    pub header_patch: serde_json::Value,
+    pub signer: Signer,
+    /// Replaces these bytes of the serialized claims before signing, to
+    /// make a payload that is not UTF-8.
+    pub payload_bytes: Option<(Vec<u8>, Vec<u8>)>,
+    /// `token_type` of the token response.
+    pub token_type: String,
+    /// Leave `id_token` out of the token response.
+    pub omit_id_token: bool,
+    /// Answer the token request with this `error`.
+    pub token_error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +136,7 @@ struct OpState {
     codes: Mutex<HashMap<String, CodeEntry>>,
     next_code: AtomicUsize,
     jwks_hits: AtomicUsize,
+    attacker_jwks_hits: AtomicUsize,
 }
 
 #[derive(Clone)]
@@ -139,6 +167,14 @@ impl FakeOp {
                 id_token_padding: 0,
                 access_token_ttl: 3600,
                 sub: SUB.to_owned(),
+                discovery_patch: json!({}),
+                claims_patch: json!({}),
+                header_patch: json!({}),
+                signer: Signer::Rsa,
+                payload_bytes: None,
+                token_type: "Bearer".to_owned(),
+                omit_id_token: false,
+                token_error: None,
             }),
             authorize_requests: Mutex::default(),
             token_requests: Mutex::default(),
@@ -146,10 +182,12 @@ impl FakeOp {
             codes: Mutex::default(),
             next_code: AtomicUsize::new(1),
             jwks_hits: AtomicUsize::new(0),
+            attacker_jwks_hits: AtomicUsize::new(0),
         });
         let app = Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
             .route("/jwks", get(jwks))
+            .route("/attacker-jwks", get(attacker_jwks))
             .route("/authorize", get(authorize))
             .route("/token", post(token))
             .route("/logout", get(|| async { "bye" }))
@@ -183,11 +221,36 @@ impl FakeOp {
     pub fn jwks_hits(&self) -> usize {
         self.state.jwks_hits.load(Ordering::SeqCst)
     }
+
+    /// Requests for the JWKS that only a forged `jku` header points to.
+    pub fn attacker_jwks_hits(&self) -> usize {
+        self.state.attacker_jwks_hits.load(Ordering::SeqCst)
+    }
+
+    /// The JWK of key `i` (0 is the one the JWKS serves by default).
+    pub fn jwk(&self, i: usize) -> serde_json::Value {
+        self.state.keys[i].jwk()
+    }
+}
+
+/// Sets each key of `patch` on `target`, or removes it where the value is `null`.
+fn merge(target: &mut serde_json::Value, patch: &serde_json::Value) {
+    let (Some(target), Some(patch)) = (target.as_object_mut(), patch.as_object()) else {
+        return;
+    };
+    for (k, v) in patch {
+        if v.is_null() {
+            target.remove(k);
+        } else {
+            target.insert(k.clone(), v.clone());
+        }
+    }
 }
 
 async fn discovery(State(op): State<Arc<OpState>>) -> Json<serde_json::Value> {
     let i = &op.issuer;
-    Json(json!({
+    let patch = op.behavior.lock().unwrap().discovery_patch.clone();
+    let mut doc = json!({
         "issuer": i,
         "authorization_endpoint": format!("{i}/authorize"),
         "token_endpoint": format!("{i}/token"),
@@ -198,7 +261,15 @@ async fn discovery(State(op): State<Arc<OpState>>) -> Json<serde_json::Value> {
         "id_token_signing_alg_values_supported": ["RS256"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
         "authorization_response_iss_parameter_supported": op.advertise_iss,
-    }))
+    });
+    merge(&mut doc, &patch);
+    Json(doc)
+}
+
+/// Key 1, served where no discovery document points.
+async fn attacker_jwks(State(op): State<Arc<OpState>>) -> Json<serde_json::Value> {
+    op.attacker_jwks_hits.fetch_add(1, Ordering::SeqCst);
+    Json(json!({ "keys": [op.keys[1].jwk()] }))
 }
 
 async fn jwks(State(op): State<Arc<OpState>>) -> Json<serde_json::Value> {
@@ -316,9 +387,10 @@ async fn token(
     }
 
     let behavior = op.behavior.lock().unwrap().clone();
+    if let Some(error) = &behavior.token_error {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": error}))).into_response();
+    }
     let key = &op.keys[behavior.signing_key];
-    let mut header = Header::new(Algorithm::RS256);
-    header.kid = Some(key.kid.to_owned());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -336,15 +408,58 @@ async fn token(
         // Only the size matters: cookies are not compressed.
         claims["pad"] = "x".repeat(behavior.id_token_padding).into();
     }
-    let id_token = jsonwebtoken::encode(&header, &claims, &key.encoding).unwrap();
+    merge(&mut claims, &behavior.claims_patch);
+    let id_token = sign_id_token(key, &behavior, &claims);
     op.issued_id_tokens.lock().unwrap().push(id_token.clone());
-    Json(json!({
+    let mut response = json!({
         "access_token": "access-token-1",
-        "token_type": "Bearer",
+        "token_type": behavior.token_type,
         "expires_in": behavior.access_token_ttl,
         "id_token": id_token,
-    }))
-    .into_response()
+    });
+    if behavior.omit_id_token {
+        response.as_object_mut().unwrap().remove("id_token");
+    }
+    Json(response).into_response()
+}
+
+/// A compact JWS built by hand, so the header and the payload bytes can be
+/// anything a forger would send.
+fn sign_id_token(key: &TestKey, behavior: &Behavior, claims: &serde_json::Value) -> String {
+    let alg = match behavior.signer {
+        Signer::Rsa => "RS256",
+        Signer::ClientSecret => "HS256",
+        Signer::Unsigned => "none",
+    };
+    let mut header = json!({"alg": alg, "typ": "JWT", "kid": key.kid});
+    merge(&mut header, &behavior.header_patch);
+    let mut payload = serde_json::to_vec(claims).unwrap();
+    if let Some((from, to)) = &behavior.payload_bytes {
+        let at = payload
+            .windows(from.len())
+            .position(|w| w == from.as_slice())
+            .expect("payload_bytes: the bytes to replace are not in the claims");
+        payload.splice(at..at + from.len(), to.iter().copied());
+    }
+    let signing_input = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap()),
+        URL_SAFE_NO_PAD.encode(&payload)
+    );
+    let signature = match behavior.signer {
+        Signer::Rsa => {
+            jsonwebtoken::crypto::sign(signing_input.as_bytes(), &key.encoding, Algorithm::RS256)
+                .unwrap()
+        }
+        Signer::ClientSecret => jsonwebtoken::crypto::sign(
+            signing_input.as_bytes(),
+            &EncodingKey::from_secret(CLIENT_SECRET.as_bytes()),
+            Algorithm::HS256,
+        )
+        .unwrap(),
+        Signer::Unsigned => String::new(),
+    };
+    format!("{signing_input}.{signature}")
 }
 
 pub struct Resp {
@@ -432,6 +547,35 @@ impl Browser {
         self.send(self.client.post(url), url).await
     }
 
+    /// A GET from the jar, with these extra request headers.
+    pub async fn get_with(&mut self, url: &str, headers: &[(&str, &str)]) -> Resp {
+        let mut req = self.client.get(url);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        self.send(req, url).await
+    }
+
+    /// A form POST from a page of `url`'s own origin, with the
+    /// `Origin` and `Sec-Fetch-Site` a browser sends with it.
+    pub async fn submit(&mut self, url: &str) -> Resp {
+        let origin = Url::parse(url).unwrap().origin().ascii_serialization();
+        self.post_with(
+            url,
+            &[("origin", &origin), ("sec-fetch-site", "same-origin")],
+        )
+        .await
+    }
+
+    /// A POST from the jar, with these extra request headers.
+    pub async fn post_with(&mut self, url: &str, headers: &[(&str, &str)]) -> Resp {
+        let mut req = self.client.post(url);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        self.send(req, url).await
+    }
+
     /// A GET with exactly this `Cookie` header, in this order, instead of the
     /// jar's.
     pub async fn get_with_cookie_header(&self, url: &str, cookie: &str) -> Resp {
@@ -447,6 +591,19 @@ impl Browser {
             headers: res.headers().clone(),
             body: res.text().await.unwrap(),
         }
+    }
+
+    /// The `Cookie` header this browser sends to `url`, in jar order.
+    pub fn cookie_header(&self, url: &str) -> String {
+        self.jar
+            .get(&authority(url))
+            .map(|c| {
+                c.0.iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+            .unwrap_or_default()
     }
 
     pub fn cookie(&self, url: &str, name: &str) -> Option<String> {
@@ -510,6 +667,33 @@ impl Browser {
     }
 }
 
+/// A request whose `Cookie` header is exactly these bytes, which may hold
+/// any byte a browser sends (obs-text, or bytes that are not UTF-8).
+pub async fn raw_request(
+    method: reqwest::Method,
+    url: &str,
+    cookie: &[u8],
+    headers: &[(&str, &str)],
+) -> Resp {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let mut req = client.request(method, url).header(
+        header::COOKIE,
+        header::HeaderValue::from_bytes(cookie).unwrap(),
+    );
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let res = req.send().await.unwrap();
+    Resp {
+        status: res.status(),
+        headers: res.headers().clone(),
+        body: res.text().await.unwrap(),
+    }
+}
+
 fn authority(url: &str) -> String {
     let u = Url::parse(url).unwrap();
     format!(
@@ -547,8 +731,10 @@ pub struct Opts {
     pub client_auth: ClientAuth,
     pub client_id: &'static str,
     pub advertise_iss: bool,
-    pub login_ttl: Duration,
-    pub session_ttl: Duration,
+    /// The crate's default when `None`.
+    pub login_ttl: Option<Duration>,
+    /// The crate's default when `None`.
+    pub session_ttl: Option<Duration>,
     /// Store mode only; a fresh `MemoryStore` when `None`.
     pub store: Option<Arc<dyn SessionStore>>,
 }
@@ -561,8 +747,8 @@ impl Default for Opts {
             client_auth: ClientAuth::Basic,
             client_id: CLIENT_ID,
             advertise_iss: true,
-            login_ttl: Duration::from_secs(600),
-            session_ttl: Duration::from_secs(3600),
+            login_ttl: None,
+            session_ttl: Some(Duration::from_secs(3600)),
             store: None,
         }
     }
@@ -593,7 +779,7 @@ impl Rp {
     pub async fn start_on(op: FakeOp, opts: Opts) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let config = Config::new(
+        let mut config = Config::new(
             &op.issuer,
             opts.client_id,
             CLIENT_SECRET,
@@ -601,10 +787,14 @@ impl Rp {
         )
         .unwrap()
         .client_auth(opts.client_auth)
-        .login_ttl(opts.login_ttl)
-        .session_ttl(opts.session_ttl)
         .post_logout_redirect_uri(&format!("{base}/"))
         .unwrap();
+        if let Some(ttl) = opts.login_ttl {
+            config = config.login_ttl(ttl);
+        }
+        if let Some(ttl) = opts.session_ttl {
+            config = config.session_ttl(ttl);
+        }
         let storage = match opts.mode {
             Mode::Store => {
                 Storage::Store(opts.store.unwrap_or_else(|| Arc::new(MemoryStore::new())))
@@ -623,6 +813,7 @@ impl Rp {
         let app = Router::new()
             .route("/me", get(me))
             .route("/token", get(current_access_token))
+            .route("/email", get(email))
             .merge(bff.router())
             .with_state(state);
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -690,6 +881,91 @@ async fn me(State(state): State<AppState>, auth: AuthSession) -> String {
     format!("{} {}", state.greeting, auth.sub())
 }
 
+async fn email(auth: AuthSession) -> String {
+    auth.claims()["email"].as_str().unwrap_or("none").to_owned()
+}
+
 async fn current_access_token(auth: AuthSession) -> String {
     auth.access_token().unwrap_or("none").to_owned()
+}
+
+pub const LOGIN_COOKIE_PREFIX: &str = "__Host-bff-login-";
+/// Every session cookie name, both modes: `__Host-bff-session`, `__Host-bff-sess.N`.
+pub const SESSION_COOKIE_PREFIX: &str = "__Host-bff-sess";
+
+pub fn query(url: &str) -> std::collections::HashMap<String, String> {
+    Url::parse(url)
+        .unwrap()
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
+}
+
+/// The login cookie a `/auth/login` response sets, as (name, value).
+pub fn login_cookie(login: &Resp) -> (String, String) {
+    login
+        .set_cookies()
+        .into_iter()
+        .filter(|l| l.starts_with(LOGIN_COOKIE_PREFIX) && !l.contains("Max-Age=0"))
+        .map(|l| {
+            let (name, value) = l.split(';').next().unwrap().split_once('=').unwrap();
+            (name.to_owned(), value.to_owned())
+        })
+        .next()
+        .unwrap_or_else(|| panic!("no login cookie in {:?}", login.set_cookies()))
+}
+
+pub fn assert_cookie_attrs(line: &str) {
+    for attr in ["Path=/", "Secure", "HttpOnly", "SameSite=Lax"] {
+        assert!(line.split("; ").any(|a| a == attr), "{line} lacks {attr}");
+    }
+    assert!(!line.to_ascii_lowercase().contains("domain"), "{line}");
+}
+
+pub fn assert_generic_400(resp: &Resp) {
+    assert_eq!(resp.status, StatusCode::BAD_REQUEST, "body: {}", resp.body);
+    assert!(
+        resp.set_cookies()
+            .iter()
+            .filter(|c| c.starts_with(SESSION_COOKIE_PREFIX))
+            .all(|c| c.contains("Max-Age=0")),
+        "a failed callback must not create a session: {:?}",
+        resp.set_cookies()
+    );
+}
+
+/// Names that a browser does not treat as `__Host-` (so a sibling subdomain or
+/// a plain-http response can set them) but that percent-decode to `name`.
+pub fn encoded_twins(name: &str) -> [String; 2] {
+    [
+        name.replacen("__Host", "__%48ost", 1),
+        name.replacen("__", "%5F%5F", 1),
+    ]
+}
+
+pub async fn session_status(rp: &Rp, b: &mut Browser) -> StatusCode {
+    b.get(&rp.url("/auth/session")).await.status
+}
+
+/// Runs each test once per storage mode, as `<name>::store` and
+/// `<name>::cookie`, so a failure names the mode.
+#[allow(unused_macros)]
+macro_rules! both_modes {
+    ($(async fn $name:ident($mode:ident) $body:block)*) => {$(
+        mod $name {
+            use super::*;
+
+            async fn run($mode: Mode) $body
+
+            #[tokio::test]
+            async fn store() {
+                run(Mode::Store).await
+            }
+
+            #[tokio::test]
+            async fn cookie() {
+                run(Mode::Cookie).await
+            }
+        }
+    )*};
 }

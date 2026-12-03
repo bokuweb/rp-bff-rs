@@ -5,7 +5,7 @@ use std::fmt;
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 
-use crate::session::{LoginState, PendingLogin, Session, UnixMillis};
+use crate::session::{PendingLogin, Session, UnixMillis};
 
 /// The query string of the authorization response.
 #[derive(Debug, Default, Deserialize)]
@@ -39,7 +39,7 @@ impl fmt::Display for Rejection {
         match self {
             Self::NoLoginCookie => f.write_str("no login cookie"),
             Self::UnreadableLoginCookie => f.write_str(
-                "the login cookie does not open (tampered, copied, or sealed with a retired key)",
+                "the login cookie does not read (tampered, copied, or sealed with a retired key)",
             ),
             Self::NoState => f.write_str("no state in the response"),
             Self::StateMismatch => f.write_str("state does not match the login cookie"),
@@ -57,24 +57,22 @@ impl fmt::Display for Rejection {
     }
 }
 
-/// The browser that finishes the login must be the one that started
-/// it. Compared in constant time.
-pub fn match_state(cookie: Option<&str>, query: Option<&str>) -> Result<LoginState, Rejection> {
-    let cookie = cookie.ok_or(Rejection::NoLoginCookie)?;
+/// The browser that finishes the login must be the one that started it: the
+/// login cookie the query's state names, as what it read to (`None` if it did
+/// not open or parse), must hold that state. Compared in constant time.
+pub fn match_login<T>(
+    cookie: Option<Option<T>>,
+    state_of: impl Fn(&T) -> &str,
+    query: Option<&str>,
+) -> Result<T, Rejection> {
     let query = query.ok_or(Rejection::NoState)?;
-    if !bool::from(cookie.as_bytes().ct_eq(query.as_bytes())) {
+    let cookie = cookie
+        .ok_or(Rejection::NoLoginCookie)?
+        .ok_or(Rejection::UnreadableLoginCookie)?;
+    if !bool::from(state_of(&cookie).as_bytes().ct_eq(query.as_bytes())) {
         return Err(Rejection::StateMismatch);
     }
-    LoginState::parse(query).ok_or(Rejection::StateMismatch)
-}
-
-/// Cookie mode: the login cookie must be there and must have opened.
-pub fn unseal_login<T>(cookie: Option<&str>, opened: Option<T>) -> Result<T, Rejection> {
-    match (cookie, opened) {
-        (None, _) => Err(Rejection::NoLoginCookie),
-        (Some(_), None) => Err(Rejection::UnreadableLoginCookie),
-        (Some(_), Some(opened)) => Ok(opened),
-    }
+    Ok(cookie)
 }
 
 /// What `take_login` returned must exist and still be within its TTL.
@@ -107,6 +105,21 @@ pub fn check_response<'a>(
     query.code.as_deref().ok_or(Rejection::NoCode)
 }
 
+/// `POST /auth/logout` goes ahead only for a request from the app's own
+/// origin: `Sec-Fetch-Site: same-origin`, or, from a browser that does not
+/// send it, an `Origin` that is the app's. SameSite=Lax alone lets a sibling
+/// subdomain's form log the user out.
+pub fn logout_allowed(
+    sec_fetch_site: Option<&[u8]>,
+    origin: Option<&[u8]>,
+    app_origin: &str,
+) -> bool {
+    match sec_fetch_site {
+        Some(site) => site == b"same-origin",
+        None => origin == Some(app_origin.as_bytes()),
+    }
+}
+
 /// A stored session counts only while its own `expires_at` is ahead of `now`.
 pub fn live_session(session: Option<Session>, now: UnixMillis) -> Option<Session> {
     session.filter(|s| !s.expires_at.has_passed(now))
@@ -131,22 +144,48 @@ mod tests {
     }
 
     #[test]
-    fn state_must_match_the_cookie() {
-        let s = LoginState::generate();
-        let other = LoginState::generate();
+    fn the_login_cookie_must_hold_the_querys_state() {
+        let check = |cookie, query| match_login(cookie, |s: &&str| s, query);
+        assert_eq!(check(Some(Some("s1")), Some("s1")), Ok("s1"));
         assert_eq!(
-            match_state(Some(s.as_str()), Some(s.as_str())),
-            Ok(s.clone())
-        );
-        assert_eq!(
-            match_state(None, Some(s.as_str())),
-            Err(Rejection::NoLoginCookie)
-        );
-        assert_eq!(match_state(Some(s.as_str()), None), Err(Rejection::NoState));
-        assert_eq!(
-            match_state(Some(s.as_str()), Some(other.as_str())),
+            check(Some(Some("s2")), Some("s1")),
             Err(Rejection::StateMismatch)
         );
+        assert_eq!(check(Some(Some("s1")), None), Err(Rejection::NoState));
+        assert_eq!(check(None, Some("s1")), Err(Rejection::NoLoginCookie));
+        assert_eq!(
+            check(Some(None), Some("s1")),
+            Err(Rejection::UnreadableLoginCookie)
+        );
+        // A prefix of the state is not the state.
+        assert_eq!(
+            check(Some(Some("s")), Some("s1")),
+            Err(Rejection::StateMismatch)
+        );
+    }
+
+    #[test]
+    fn logout_needs_the_apps_own_origin() {
+        let app = "https://app.example";
+        let allowed = |site: Option<&str>, origin: Option<&str>| {
+            logout_allowed(site.map(str::as_bytes), origin.map(str::as_bytes), app)
+        };
+        assert!(allowed(Some("same-origin"), None));
+        assert!(allowed(Some("same-origin"), Some("https://other.example")));
+        assert!(allowed(None, Some(app)));
+        for site in ["same-site", "cross-site", "none", "Same-Origin", ""] {
+            assert!(!allowed(Some(site), Some(app)), "{site}");
+        }
+        for origin in [
+            None,
+            Some("null"),
+            Some("https://evil.app.example"),
+            Some("https://app.example:443"),
+            Some("http://app.example"),
+            Some("https://app.example/"),
+        ] {
+            assert!(!allowed(None, origin), "{origin:?}");
+        }
     }
 
     #[test]

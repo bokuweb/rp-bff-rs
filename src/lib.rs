@@ -38,16 +38,19 @@ pub use axum::{AuthRejection, AuthSession};
 pub use config::{ClientAuth, Config, ConfigError};
 pub use cookie::{CookieKeys, KeyError};
 pub use provider::ProviderError;
-pub use session::{Deployment, LoginState, PendingLogin, ReturnTo, Session, SessionId, UnixMillis};
+pub use session::{
+    Deployment, LoginKey, LoginState, PendingLogin, ReturnTo, Session, SessionId, UnixMillis,
+};
 #[cfg(feature = "dynamodb")]
 pub use store::DynamoStore;
 #[cfg(feature = "postgres")]
 pub use store::PostgresStore;
 pub use store::{MemoryStore, SessionStore, StoreError};
 
-use cookie::{CookieChange, Presented, SealError, SealedLogin};
+use cookie::{CookieChange, LoginTicket, Presented, SealError, SealedLogin};
 use flow::{CallbackQuery, Rejection};
 use provider::Provider;
+use session::LoginSecret;
 
 /// Where the session lives.
 #[derive(Clone)]
@@ -90,6 +93,9 @@ struct Inner {
     /// record with another one is treated as absent (cookie mode binds the
     /// same through the AAD).
     deployment: Deployment,
+    /// The app's origin, from `redirect_uri`, as a browser serializes it in
+    /// `Origin`.
+    origin: String,
 }
 
 /// Why reading or writing a session failed. Never the browser's fault.
@@ -118,10 +124,10 @@ impl<E: Into<Failure>> From<E> for CallbackError {
     }
 }
 
-/// A login that has started: the `state`, what its cookie holds, and the
-/// older login cookies to remove.
+/// A login that has started: its cookie, and the older login cookies to
+/// remove.
 pub(crate) struct StartedLogin {
-    pub state: LoginState,
+    pub cookie_name: String,
     pub cookie_value: String,
     pub stale: Vec<CookieChange>,
 }
@@ -145,12 +151,14 @@ impl Bff {
             issuer: config.issuer.clone(),
             client_id: config.client_id.clone(),
         };
+        let origin = config.redirect_uri.origin().ascii_serialization();
         Ok(Self {
             inner: Arc::new(Inner {
                 config,
                 provider,
                 storage: storage.into(),
                 deployment,
+                origin,
             }),
         })
     }
@@ -166,6 +174,7 @@ impl Bff {
             provider,
             storage,
             deployment,
+            ..
         } = &*self.inner;
         let state = LoginState::generate();
         let auth = provider.authorize(&state);
@@ -176,27 +185,33 @@ impl Bff {
             return_to,
             expires_at: UnixMillis::now().after(config.login_ttl),
         };
+        let cookie_name =
+            cookie::login_cookie_name(state.as_str()).expect("a generated state is state-like");
         let (cookie_value, stale) = match storage {
             Storage::Store(store) => {
-                store.put_login(&state, login).await?;
-                // The value is only the state, so the order the browser sends
-                // them in (creation order, RFC 6265 5.4) is the only age known.
+                let ticket = LoginTicket {
+                    state,
+                    secret: LoginSecret::generate(),
+                    expires_at: login.expires_at,
+                };
+                store
+                    .put_login(&LoginKey::of(&ticket.secret), login)
+                    .await?;
                 let stale = cookie::stale_logins(presented, |name, value| {
-                    let ok = LoginState::parse(value).is_some()
-                        && cookie::login_cookie_name(value).as_deref() == Some(name);
-                    ok.then_some(())
+                    LoginTicket::parse(value)
+                        .filter(|t| {
+                            cookie::login_cookie_name(t.state.as_str()).as_deref() == Some(name)
+                        })
+                        .map(|t| t.expires_at)
                 });
-                (state.as_str().to_owned(), stale)
+                (ticket.encode(), stale)
             }
             Storage::Cookie(keys) => {
-                let name = cookie::login_cookie_name(state.as_str())
-                    .expect("a generated state is token-shaped");
+                let aad = |name: &str| cookie::aad(&config.issuer, &config.client_id, name);
                 let state = state.as_str().to_owned();
-                let aad = cookie::aad(&config.issuer, &config.client_id, &name);
-                let sealed = cookie::seal(keys, &aad, &SealedLogin { state, login })?;
+                let sealed = cookie::seal(keys, &aad(&cookie_name), &SealedLogin { state, login })?;
                 let stale = cookie::stale_logins(presented, |name, value| {
-                    let aad = cookie::aad(&config.issuer, &config.client_id, name);
-                    cookie::open::<SealedLogin>(keys, &aad, value).map(|s| s.login.expires_at)
+                    cookie::open::<SealedLogin>(keys, &aad(name), value).map(|s| s.login.expires_at)
                 });
                 (sealed, stale)
             }
@@ -204,7 +219,7 @@ impl Bff {
         Ok((
             auth.url,
             StartedLogin {
-                state,
+                cookie_name,
                 cookie_value,
                 stale,
             },
@@ -223,19 +238,27 @@ impl Bff {
             provider,
             storage,
             deployment,
+            ..
         } = &*self.inner;
 
-        let login_cookie_name = query.state.as_deref().and_then(cookie::login_cookie_name);
-        let login_cookie = login_cookie_name.as_deref().and_then(|n| presented.get(n));
         let now = UnixMillis::now();
+        let login_cookie_name = query.state.as_deref().and_then(cookie::login_cookie_name);
+        let login_cookie = login_cookie_name
+            .as_deref()
+            .and_then(|name| Some((name, presented.get(name)?)));
         let login = match storage {
             Storage::Store(store) => {
-                let state = flow::match_state(login_cookie, query.state.as_deref())?;
-                let login = match store.take_login(&state).await? {
+                let ticket = flow::match_login(
+                    login_cookie.map(|(_, value)| LoginTicket::parse(value)),
+                    |t| t.state.as_str(),
+                    query.state.as_deref(),
+                )?;
+                let key = LoginKey::of(&ticket.secret);
+                let login = match store.take_login(&key).await? {
                     // Another deployment's login, in a shared store: it goes
                     // back for that deployment to finish.
                     Some(login) if login.deployment != *deployment => {
-                        store.put_login(&state, login).await?;
+                        store.put_login(&key, login).await?;
                         None
                     }
                     login => login,
@@ -243,16 +266,14 @@ impl Bff {
                 flow::accept_login(login, now)?
             }
             Storage::Cookie(keys) => {
-                let opened =
-                    login_cookie_name
-                        .as_deref()
-                        .zip(login_cookie)
-                        .and_then(|(name, value)| {
-                            let aad = cookie::aad(&config.issuer, &config.client_id, name);
-                            cookie::open::<SealedLogin>(keys, &aad, value)
-                        });
-                let sealed = flow::unseal_login(login_cookie, opened)?;
-                flow::match_state(Some(&sealed.state), query.state.as_deref())?;
+                let sealed = flow::match_login(
+                    login_cookie.map(|(name, value)| {
+                        let aad = cookie::aad(&config.issuer, &config.client_id, name);
+                        cookie::open::<SealedLogin>(keys, &aad, value)
+                    }),
+                    |s| s.state.as_str(),
+                    query.state.as_deref(),
+                )?;
                 flow::accept_login(Some(sealed.login), now)?
             }
         };
@@ -315,6 +336,10 @@ impl Bff {
             cookies,
             return_to: login.return_to,
         })
+    }
+
+    pub(crate) fn origin(&self) -> &str {
+        &self.inner.origin
     }
 
     pub(crate) fn login_ttl(&self) -> std::time::Duration {
@@ -380,6 +405,7 @@ impl Bff {
             provider,
             storage,
             deployment,
+            ..
         } = &*self.inner;
         let id_token_hint = match storage {
             Storage::Store(store) => {

@@ -74,7 +74,7 @@ impl FromRequestParts<AppState> for SameOrigin {
 }
 
 async fn me(auth: AuthSession) -> Json<Value> {
-    Json(json!({ "sub": auth.sub(), "claims": auth.session().claims }))
+    Json(json!({ "sub": auth.sub(), "claims": auth.claims() }))
 }
 
 async fn list_notes(State(state): State<AppState>, auth: AuthSession) -> Json<Vec<String>> {
@@ -144,8 +144,7 @@ fn logged_out_page() -> String {
 
 fn logged_in_page(auth: &AuthSession, notes: &[String]) -> String {
     let email = auth
-        .session()
-        .claims
+        .claims()
         .get("email")
         .and_then(Value::as_str)
         .map(|e| format!("<p>email: {}</p>", escape(e)))

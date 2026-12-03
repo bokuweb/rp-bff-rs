@@ -16,25 +16,60 @@ use tracing::{error, warn};
 use crate::{
     Bff, CallbackError,
     config::{LOGIN_PATH, LOGOUT_PATH, SESSION_PATH},
-    cookie::{CookieChange, Presented, login_cookie_name},
-    flow::CallbackQuery,
+    cookie::{CookieChange, Presented},
+    flow::{self, CallbackQuery},
     session::{ReturnTo, Session, UnixMillis},
 };
 
 /// The cookies the request carries, under their names exactly as sent.
-/// Nothing is percent-decoded: a browser stores `__%48ost-bff-session`
-/// without the `__Host-` rules (a sibling subdomain or a plain-http response
-/// can set it), so it must never read as `__Host-bff-session`.
+/// A browser applies the `__Host-` rules only to a name that starts with
+/// those bytes, so any other spelling that would read as one here is a
+/// cookie a sibling subdomain or a plain-http response can plant:
+/// - nothing is percent-decoded (`__%48ost-bff-session`);
+/// - only SP and HTAB are trimmed, as browsers do (RFC 6265 §5.2), never
+///   other Unicode whitespace (`\u{a0}__Host-bff-session`);
+/// - a name must be an ASCII token, and every name rp-bff reads is one.
+///
+/// Read pair by pair from the bytes: a pair that fails these rules is
+/// skipped alone. Anything on the site can set such a cookie (`lang=日本語`),
+/// and dropping the whole header for it would log the user out and make
+/// logout clear nothing.
 fn presented(headers: &HeaderMap) -> Presented {
     Presented::new(
         headers
             .get_all(header::COOKIE)
             .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(Cookie::split_parse)
-            .filter_map(Result::ok)
-            .map(|c| (c.name().to_owned(), c.value().to_owned())),
+            .flat_map(|v| v.as_bytes().split(|&b| b == b';'))
+            .filter_map(cookie_pair),
     )
+}
+
+fn cookie_pair(pair: &[u8]) -> Option<(String, String)> {
+    let eq = pair.iter().position(|&b| b == b'=')?;
+    let name = strip_wsp(&pair[..eq]);
+    let value = strip_wsp(&pair[eq + 1..]);
+    let is_token = !name.is_empty()
+        && name
+            .iter()
+            .all(|&b| b.is_ascii_graphic() && !SEPARATORS.contains(&b));
+    if !is_token {
+        return None;
+    }
+    Some((
+        String::from_utf8(name.to_vec()).ok()?,
+        String::from_utf8(value.to_vec()).ok()?,
+    ))
+}
+
+/// RFC 2616 §2.2 separators, which a cookie name (a token) cannot hold.
+const SEPARATORS: &[u8] = b"()<>@,;:\\\"/[]?={} \t";
+
+/// Strips SP and HTAB only (RFC 6265 §5.2), not every ASCII whitespace.
+fn strip_wsp(b: &[u8]) -> &[u8] {
+    let wsp = |c: &u8| *c == b' ' || *c == b'\t';
+    let start = b.iter().position(|c| !wsp(c)).unwrap_or(b.len());
+    let end = b.iter().rposition(|c| !wsp(c)).map_or(start, |i| i + 1);
+    &b[start..end]
 }
 
 /// The `Set-Cookie` lines for the changes. A removal sends `Max-Age=0`.
@@ -69,18 +104,28 @@ impl Bff {
 
 /// Extractor for handlers that need a logged-in user. Responds 401 when the
 /// browser has no live session.
+///
+/// The access token is reachable only through [`AuthSession::access_token`],
+/// which hides it once it has expired; the session itself is not handed out.
+///
+/// ```compile_fail
+/// fn raw(auth: &rp_bff::AuthSession) -> &str {
+///     &auth.session().access_token
+/// }
+/// ```
 #[derive(Debug)]
 pub struct AuthSession {
     session: Session,
 }
 
 impl AuthSession {
-    pub fn session(&self) -> &Session {
-        &self.session
-    }
-
     pub fn sub(&self) -> &str {
         &self.session.sub
+    }
+
+    /// The verified ID token claims.
+    pub fn claims(&self) -> &serde_json::Value {
+        &self.session.claims
     }
 
     /// The access token, or `None` once it has expired. The session can
@@ -138,8 +183,7 @@ fn cookie(name: impl Into<String>, value: impl Into<String>) -> Cookie<'static> 
         .build()
 }
 
-fn login_cookie(state: &str, value: String, ttl: Duration) -> Cookie<'static> {
-    let name = login_cookie_name(state).expect("a generated state is token-shaped");
+fn login_cookie(name: &str, value: String, ttl: Duration) -> Cookie<'static> {
     let mut cookie = cookie(name, value);
     cookie.set_max_age(time::Duration::seconds(
         i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX),
@@ -171,11 +215,7 @@ async fn login(
         .map_or_else(ReturnTo::root, |r| ReturnTo::parse(&r));
     match bff.start_login(&presented(&headers), return_to).await {
         Ok((url, started)) => {
-            let cookie = login_cookie(
-                started.state.as_str(),
-                started.cookie_value,
-                bff.login_ttl(),
-            );
+            let cookie = login_cookie(&started.cookie_name, started.cookie_value, bff.login_ttl());
             // The removals first: should one share the new cookie's name, the
             // new cookie is the line the browser applies last.
             no_store(
@@ -189,7 +229,7 @@ async fn login(
         }
         Err(e) => {
             error!(error = %e, "starting a login failed");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            no_store(StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
     }
 }
@@ -218,24 +258,63 @@ async fn callback(
         }
         Err(CallbackError::Failed(e)) => {
             error!(error = %e, "finishing a login failed");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            no_store(StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
     }
 }
 
 async fn logout(State(bff): State<Bff>, headers: HeaderMap) -> Response {
+    let header = |name| headers.get(name).map(HeaderValue::as_bytes);
+    if !flow::logout_allowed(header("sec-fetch-site"), header("origin"), bff.origin()) {
+        warn!("logout refused: the request is not from the app's own origin");
+        return no_store((StatusCode::FORBIDDEN, "cross-origin logout refused").into_response());
+    }
     let presented = presented(&headers);
     let cookies = set_cookies(bff.logout_cookies(&presented));
     match bff.logout(&presented).await {
         Ok(target) => no_store((cookies, Redirect::to(&target)).into_response()),
         Err(e) => {
             error!(error = %e, "logout failed");
-            (cookies, StatusCode::INTERNAL_SERVER_ERROR).into_response()
+            no_store((cookies, StatusCode::INTERNAL_SERVER_ERROR).into_response())
         }
     }
 }
 
 async fn session(auth: AuthSession) -> Response {
-    let s = auth.session();
-    no_store(Json(serde_json::json!({ "sub": s.sub, "claims": s.claims })).into_response())
+    no_store(
+        Json(serde_json::json!({ "sub": auth.sub(), "claims": auth.claims() })).into_response(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cookie_pair;
+
+    fn pair(raw: &str) -> Option<(String, String)> {
+        cookie_pair(raw.as_bytes())
+    }
+
+    #[test]
+    fn names_are_read_as_a_browser_stores_them() {
+        let host = |v: &str| Some(("__Host-bff-session".to_owned(), v.to_owned()));
+        // A browser trims SP and HTAB, so these are the real cookie.
+        assert_eq!(pair(" \t__Host-bff-session = id \t"), host("id"));
+        // Anything else a browser keeps in the name is another cookie,
+        // one that a sibling subdomain can set.
+        for twin in [
+            "\u{a0}__Host-bff-session=id",
+            "\u{3000}__Host-bff-session=id",
+            "__%48ost-bff-session=id",
+            "\u{b}__Host-bff-session=id",
+        ] {
+            let name = pair(twin).map(|(name, _)| name);
+            assert_ne!(name.as_deref(), Some("__Host-bff-session"), "{twin:?}");
+        }
+        assert_eq!(
+            pair("lang=日本語"),
+            Some(("lang".to_owned(), "日本語".to_owned()))
+        );
+        assert_eq!(pair("noequals"), None);
+        assert_eq!(pair("=value"), None);
+    }
 }

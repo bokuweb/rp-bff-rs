@@ -4,11 +4,11 @@ axum のアプリを OIDC の RP（Relying Party）にする crate です。BFF�
 
 - ブラウザが持つのは `__Host-bff-session` の Cookie に入ったセッション ID だけで、token はサーバー側の store に置きます
 - ログインは authorization code フローだけで、`nonce` と PKCE（S256）を必ず付けます
-- ログインごとに login Cookie（`__Host-bff-login-<state の先頭 8 文字>`）を作るので、同じブラウザで複数のログインを同時に進められます（残すのは新しい 3 つまで）
+- ログインごとに login Cookie（`__Host-bff-login-<state の先頭 8 文字>`）を作るので、同じブラウザで複数のログインを同時に進められます。同時に始めたログインも互いを上書きしません（ログインを始めるときに残すのは新しい 3 つまで）
 - callback では、state と login Cookie の一致、1 回限りの使用、RFC 9207 の `iss`、ID token の署名（RS256）、`iss`、`aud`、`exp`、`nonce` を確かめます
 - OP が鍵を更新したときは、JWKS を 1 回だけ取り直して確かめ直します
 
-fraim-auth を直接の OP として使うために作りましたが、中身は標準の OIDC だけです。設計は [docs/design.md](docs/design.md) にあります。
+fraim-auth を直接の OP として使うために作りましたが、中身は標準の OIDC だけです。設計は [docs/design.md](docs/design.md) に、仕様の要件とそれを示すテストの対応は [docs/security.md](docs/security.md) にあります。
 
 ## 使い方
 
@@ -37,7 +37,7 @@ let app: axum::Router = axum::Router::<Bff>::new()
 |---|---|
 | `GET /auth/login?return_to=/path` | OP の authorize へ 303。`return_to` はサイト内の 512 バイトまでのパスだけを受け、それ以外は `/` にする |
 | `GET <redirect_uri のパス>` | code を token に交換し、新しいセッションを作って `return_to` へ 303。失敗は理由を区別しない 400（理由は `tracing` に出す） |
-| `POST /auth/logout` | セッションを消し、OP の `end_session_endpoint` へ 303（RP-Initiated Logout 1.0） |
+| `POST /auth/logout` | セッションを消し、OP の `end_session_endpoint` へ 303（RP-Initiated Logout 1.0）。アプリ自身のオリジンからの POST（`Sec-Fetch-Site: same-origin`、それが無ければ `Origin`）だけを受け、ほかは 403 |
 | `GET /auth/session` | `{"sub": …, "claims": {…}}`。セッションが無ければ 401 |
 
 アプリが自分の state を持つときは、`FromRef` で `Bff` を取り出せるようにします。
@@ -58,9 +58,9 @@ let app = Router::new()
     .with_state(AppState { bff, db });
 ```
 
-アプリのハンドラは `AuthSession` を引数に取れば、ログインしていないときに 401 を返せます。`AuthSession::session()` から ID token の claims を、`AuthSession::access_token()` から access token を読めます。access token は期限を過ぎると `None` になります（セッションは残ります）。
+アプリのハンドラは `AuthSession` を引数に取れば、ログインしていないときに 401 を返せます。`AuthSession::sub()` と `AuthSession::claims()` から ID token の `sub` と claims を、`AuthSession::access_token()` から access token を読めます。access token は期限を過ぎると `None` になります（セッションは残ります）。access token を期限に関わらず読む口はありません。
 
-別サイトからの `POST /auth/logout` は Cookie を運ばないので、`id_token_hint` なしで OP の `end_session_endpoint` へ送り返すだけです（確認を出すかは OP が決めます）。また `AuthSession` の後ろの route は CSRF 対策を SameSite=Lax だけに頼るので、状態を変える route では `Sec-Fetch-Site` やカスタムヘッダーなども確かめてください。
+`POST /auth/logout` は、ほかのオリジンから（兄弟のサブドメインを含む）なら 403 を返し、セッションも Cookie も変えません。`fetch` で呼ぶときも、ブラウザが付ける `Sec-Fetch-Site` と `Origin` のままで通ります。一方 `AuthSession` の後ろの route は CSRF 対策を SameSite=Lax だけに頼るので、状態を変える route では `Sec-Fetch-Site` やカスタムヘッダーなども確かめてください。
 
 client の認証は既定で `client_secret_basic` です。`Config::client_auth(ClientAuth::Post)` で `client_secret_post` にできます。
 

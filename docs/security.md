@@ -17,7 +17,6 @@ rp-bff が従う仕様の要件を 1 つずつ挙げ、どう満たしている�
 
 重い順です。どれも、それだけでほかのユーザーのセッションや token を取れるものではありません。
 
-1. discovery が出す endpoint の scheme を確かめない。OP の discovery が http の `token_endpoint` を出すと、client secret と code を平文で送る（OIDC Core §16.17、RFC 9700 §2.6）。discovery 自体は https で取り、証明書も確かめるので、起こるのは OP の設定の誤りか OP 側の侵害のとき
 2. `POST /auth/logout` の CSRF 対策が SameSite=Lax だけ。同じサイトの別のオリジン（兄弟のサブドメイン）のページは Cookie 付きで POST でき、セッションを終えられる（強制ログアウト。browser-based-apps §6.1.3.3、ASVS V13.2.3）
 3. token response の `token_type` を確かめない。`Bearer` 以外（`DPoP` など）でも受け、`AuthSession::access_token()` でアプリに渡す（OIDC Core §3.1.3.5、RFC 6749 §7.1）
 4. ID token の `azp` を確かめない。`aud` が自分だけでも、`azp` が別の client の ID token を受ける（OIDC Core §3.1.3.7 step 5、SHOULD）。openidconnect 4.1 はこの確認をしない
@@ -108,7 +107,7 @@ rp-bff が従う仕様の要件を 1 つずつ挙げ、どう満たしている�
 | §16.12 SHOULD NOT：検証で誤りを見つけた瞬間にやめない（タイミング攻撃） | N/A: 署名と AEAD の検証は暗号ライブラリ（RustCrypto、ring）の中。state は定数時間で比べる（src/flow.rs:65）が、時間差はテストで示せない | |
 | §16.15 MUST：discovery の `issuer` と ID token の `iss` を一致させる | discovery の `issuer` を設定の issuer と比べ、ID token の `iss` も同じ値と比べる | `tests/security.rs::discovery_naming_another_issuer_is_refused`、`tests/security.rs::an_id_token_from_another_issuer_is_rejected` |
 | §16.17 MUST：TLS で守り、サーバー証明書を確かめる | reqwest と rustls（webpki-roots）が証明書を確かめる。issuer は https だけ（loopback を除く）。OP からのリダイレクトはたどらない（src/provider.rs:107） | `tests/security.rs::discovery_over_tls_refuses_an_untrusted_certificate`、`tests/security.rs::config_requires_https_except_for_loopback` |
-| §16.17 MUST、RFC 9700 §2.6：discovery が出す endpoint との通信も TLS で守る | **未達**。discovery の `token_endpoint` などの scheme を確かめない。OP が http の token endpoint を出すと、client secret と code を平文で送る | `tests/security.rs::discovery_with_a_plain_http_endpoint_is_refused` |
+| §16.17 MUST、RFC 9700 §2.6：discovery が出す endpoint との通信も TLS で守る | discovery が出す `authorization_endpoint`、`token_endpoint`、`jwks_uri`、`userinfo_endpoint`、`end_session_endpoint` のどれかが https でなければ（loopback の http を除く）、`Bff::discover` が失敗する（src/provider.rs:123）。JWKS は discovery の途中で取ってしまうが、使う前に止まる | `tests/security.rs::discovery_with_a_plain_http_endpoint_is_refused` |
 | §16.19 MUST：MAC に使う client secret のエントロピー | N/A: HS256 などを許さない | |
 | §16.22 MUST NOT（OP）：redirect URI へ 307 で送らない | N/A: OP の要件 | |
 

@@ -425,10 +425,37 @@ async fn discovery_naming_another_issuer_is_refused() {
 }
 
 #[tokio::test]
-#[ignore = "finding: discovery that advertises a plain-http token endpoint on a non-loopback host is accepted, so the client secret would go out in clear (OIDC Core 16.17, RFC 9700 2.6)"]
 async fn discovery_with_a_plain_http_endpoint_is_refused() {
-    let result = discover_with(|_| json!({"token_endpoint": "http://op.example/token"})).await;
-    assert!(result.is_err());
+    for endpoint in [
+        "token_endpoint",
+        "authorization_endpoint",
+        "userinfo_endpoint",
+        "end_session_endpoint",
+    ] {
+        let result = discover_with(|_| json!({ endpoint: "http://op.example/x" })).await;
+        assert!(
+            matches!(result, Err(ProviderError::InsecureEndpoint(e)) if e == endpoint),
+            "{endpoint}: {:?}",
+            result.err()
+        );
+        // https anywhere, and http on loopback, are fine.
+        let ok = discover_with(|_| json!({ endpoint: "https://op.example/x" })).await;
+        assert!(ok.is_ok(), "{endpoint}: {:?}", ok.err());
+        let ok = discover_with(|_| json!({ endpoint: "http://127.0.0.1:1/x" })).await;
+        assert!(ok.is_ok(), "{endpoint}: {:?}", ok.err());
+    }
+    // The JWKS is fetched during discovery, so a plain-http one that answers
+    // must be refused after the fetch.
+    let result = discover_with(|i| {
+        let port = Url::parse(i).unwrap().port().unwrap();
+        json!({ "jwks_uri": format!("http://localhost.:{port}/jwks") })
+    })
+    .await;
+    assert!(
+        matches!(result, Err(ProviderError::InsecureEndpoint("jwks_uri"))),
+        "{:?}",
+        result.err()
+    );
 }
 
 #[tokio::test]

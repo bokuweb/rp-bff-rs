@@ -142,15 +142,19 @@ impl Config {
 
 fn parse_url(field: &'static str, value: &str) -> Result<Url, ConfigError> {
     let url = Url::parse(value).map_err(|source| ConfigError::InvalidUrl { field, source })?;
-    let secure = match url.scheme() {
-        "https" => true,
-        "http" => is_loopback(&url),
-        _ => false,
-    };
-    if secure {
+    if is_secure(&url) {
         Ok(url)
     } else {
         Err(ConfigError::InsecureUrl { field })
+    }
+}
+
+/// https, or http to a loopback host.
+pub(crate) fn is_secure(url: &Url) -> bool {
+    match url.scheme() {
+        "https" => true,
+        "http" => is_loopback(url),
+        _ => false,
     }
 }
 

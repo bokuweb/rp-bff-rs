@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{
-    config::{ClientAuth, Config},
+    config::{ClientAuth, Config, is_secure},
     session::{LoginState, UnixMillis},
 };
 
@@ -66,6 +66,8 @@ pub enum ProviderError {
     Discovery(String),
     #[error("the OP advertises no token endpoint")]
     NoTokenEndpoint,
+    #[error("the OP advertises a {0} that is not https (http is allowed only for loopback hosts)")]
+    InsecureEndpoint(&'static str),
     #[error("token request: {0}")]
     Token(String),
     #[error("the token response has no ID token")]
@@ -116,6 +118,26 @@ impl Provider {
             .map_err(|e| ProviderError::Discovery(e.to_string()))?;
 
         let extras = metadata.additional_metadata().clone();
+        // The client secret and the code go to these. The JWKS was already
+        // fetched by now, but nothing has used it.
+        let endpoints = [
+            (
+                "authorization_endpoint",
+                Some(metadata.authorization_endpoint().url()),
+            ),
+            ("token_endpoint", metadata.token_endpoint().map(|u| u.url())),
+            ("jwks_uri", Some(metadata.jwks_uri().url())),
+            (
+                "userinfo_endpoint",
+                metadata.userinfo_endpoint().map(|u| u.url()),
+            ),
+            ("end_session_endpoint", extras.end_session_endpoint.as_ref()),
+        ];
+        for (field, url) in endpoints {
+            if url.is_some_and(|url| !is_secure(url)) {
+                return Err(ProviderError::InsecureEndpoint(field));
+            }
+        }
         let jwks_url = metadata.jwks_uri().clone();
         let jwks = metadata.jwks().clone();
 

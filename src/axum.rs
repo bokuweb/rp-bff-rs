@@ -194,7 +194,7 @@ async fn login(
         }
         Err(e) => {
             error!(error = %e, "starting a login failed");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            no_store(StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
     }
 }
@@ -223,7 +223,7 @@ async fn callback(
         }
         Err(CallbackError::Failed(e)) => {
             error!(error = %e, "finishing a login failed");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            no_store(StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
     }
 }
@@ -235,7 +235,7 @@ async fn logout(State(bff): State<Bff>, headers: HeaderMap) -> Response {
         Ok(target) => no_store((cookies, Redirect::to(&target)).into_response()),
         Err(e) => {
             error!(error = %e, "logout failed");
-            (cookies, StatusCode::INTERNAL_SERVER_ERROR).into_response()
+            no_store((cookies, StatusCode::INTERNAL_SERVER_ERROR).into_response())
         }
     }
 }

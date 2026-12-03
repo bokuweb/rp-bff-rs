@@ -108,14 +108,30 @@ impl ReturnTo {
 
     /// Anything that is not a plain absolute path becomes `/`. Rejected:
     /// no leading `/`, a leading `//` or `/\` (both read as a different
-    /// host), control characters, and more than `MAX_LEN` bytes.
+    /// host), and control characters. Bytes outside ASCII are
+    /// percent-encoded, since `Location` carries ASCII only; the result
+    /// becomes `/` if it is longer than `MAX_LEN` bytes.
     pub fn parse(s: &str) -> Self {
-        let ok = s.len() <= Self::MAX_LEN
-            && s.starts_with('/')
+        let local = s.starts_with('/')
             && !s.starts_with("//")
             && !s.starts_with("/\\")
             && !s.chars().any(char::is_control);
-        if ok { Self(s.to_owned()) } else { Self::root() }
+        if !local {
+            return Self::root();
+        }
+        let mut encoded = String::with_capacity(s.len());
+        for b in s.bytes() {
+            if b.is_ascii() {
+                encoded.push(char::from(b));
+            } else {
+                encoded.push_str(&format!("%{b:02X}"));
+            }
+        }
+        if encoded.len() <= Self::MAX_LEN {
+            Self(encoded)
+        } else {
+            Self::root()
+        }
     }
 
     pub fn as_str(&self) -> &str {
@@ -213,6 +229,28 @@ mod tests {
         assert_eq!(ReturnTo::parse(&at_cap).as_str(), at_cap);
         let over = format!("/{}", "a".repeat(512));
         assert_eq!(ReturnTo::parse(&over).as_str(), "/");
+    }
+
+    #[test]
+    fn return_to_percent_encodes_bytes_outside_ascii() {
+        assert_eq!(
+            ReturnTo::parse("/記事/1?q=あ").as_str(),
+            "/%E8%A8%98%E4%BA%8B/1?q=%E3%81%82"
+        );
+        assert_eq!(ReturnTo::parse("/\u{a0}/x").as_str(), "/%C2%A0/x");
+        // A C1 control is still a control.
+        assert_eq!(ReturnTo::parse("/\u{85}x").as_str(), "/");
+        let encoded = ReturnTo::parse("/あ");
+        assert_eq!(ReturnTo::parse(encoded.as_str()), encoded);
+    }
+
+    #[test]
+    fn the_512_byte_cap_applies_to_the_encoded_form() {
+        // 1 + 57 * 9 = 514 bytes once encoded, 172 before.
+        let over = format!("/{}", "あ".repeat(57));
+        assert_eq!(ReturnTo::parse(&over).as_str(), "/");
+        let at_cap = format!("/{}{}", "あ".repeat(56), "a".repeat(7));
+        assert_eq!(ReturnTo::parse(&at_cap).as_str().len(), 512);
     }
 
     #[test]

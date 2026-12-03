@@ -734,3 +734,149 @@ async fn a_cookie_that_is_not_ascii_hides_no_other_cookie(mode) {
     }
 }
 }
+
+// return_to and the responses that end a login.
+
+both_modes! {
+async fn a_return_to_outside_ascii_is_kept_percent_encoded(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    let done = rp.login(&mut b, Some("/記事/1?q=あ")).await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{mode:?}: {}", done.body);
+    assert_eq!(done.location(), "/%E8%A8%98%E4%BA%8B/1?q=%E3%81%82");
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::OK);
+}
+}
+
+/// Every return_to a page can send, one character at a time: the login ends
+/// in a redirect, and a browser resolving its `Location` stays on the site.
+#[tokio::test]
+async fn no_return_to_ends_a_login_in_an_error_or_off_site() {
+    let rp = Arc::new(Rp::start(Opts::default()).await);
+    let mut candidates = Vec::new();
+    for c in (0u32..0x100)
+        .chain([0x2028, 0x3000, 0xfeff, 0xff0f])
+        .filter_map(char::from_u32)
+    {
+        candidates.push(format!("/{c}/evil.example"));
+        candidates.push(format!("/{c}\\evil.example"));
+        candidates.push(format!("{c}//evil.example"));
+        candidates.push(format!("/x{c}y"));
+    }
+    for chunk in candidates.chunks(64) {
+        let mut runs = tokio::task::JoinSet::new();
+        for return_to in chunk {
+            let (rp, return_to) = (rp.clone(), return_to.clone());
+            runs.spawn(async move {
+                let site = Url::parse(&rp.base).unwrap();
+                let mut b = Browser::new();
+                let done = rp.login(&mut b, Some(&return_to)).await;
+                assert_eq!(
+                    done.status,
+                    StatusCode::SEE_OTHER,
+                    "{return_to:?}: {}",
+                    done.body
+                );
+                // What a browser's URL parser does first: drop tab and
+                // newlines, trim C0 controls and spaces.
+                let location: String = done
+                    .location()
+                    .chars()
+                    .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+                    .collect();
+                let resolved = site
+                    .join(location.trim_matches(|c: char| c <= ' '))
+                    .unwrap();
+                assert_eq!(
+                    resolved.origin(),
+                    site.origin(),
+                    "{return_to:?} -> {resolved}"
+                );
+            });
+        }
+        while let Some(run) = runs.join_next().await {
+            run.unwrap();
+        }
+    }
+}
+
+/// A store that fails every call once `fail` is set.
+#[derive(Default)]
+struct Failing {
+    inner: MemoryStore,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl Failing {
+    fn check(&self) -> Result<(), StoreError> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(StoreError("the store is down".into()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[async_trait]
+impl SessionStore for Failing {
+    async fn put_login(&self, state: &LoginState, login: PendingLogin) -> Result<(), StoreError> {
+        self.check()?;
+        self.inner.put_login(state, login).await
+    }
+    async fn take_login(&self, state: &LoginState) -> Result<Option<PendingLogin>, StoreError> {
+        self.check()?;
+        self.inner.take_login(state).await
+    }
+    async fn put_session(&self, id: &SessionId, session: Session) -> Result<(), StoreError> {
+        self.check()?;
+        self.inner.put_session(id, session).await
+    }
+    async fn get_session(&self, id: &SessionId) -> Result<Option<Session>, StoreError> {
+        self.check()?;
+        self.inner.get_session(id).await
+    }
+    async fn delete_session(&self, id: &SessionId) -> Result<(), StoreError> {
+        self.check()?;
+        self.inner.delete_session(id).await
+    }
+}
+
+#[tokio::test]
+async fn store_mode_a_failing_store_gets_a_500_that_is_not_cached() {
+    let store = Arc::new(Failing::default());
+    let rp = Rp::start(Opts {
+        store: Some(store.clone()),
+        ..Opts::default()
+    })
+    .await;
+    let fail = |on| store.fail.store(on, std::sync::atomic::Ordering::SeqCst);
+    let mut b = Browser::new();
+
+    fail(true);
+    let login = b.get(&rp.login_url(None)).await;
+    fail(false);
+    let (_, callback) = rp.begin(&mut b, None).await;
+    fail(true);
+    let finish = b.get(&callback).await;
+    fail(false);
+    rp.login(&mut b, None).await;
+    fail(true);
+    let session = b.get(&rp.url("/auth/session")).await;
+    let logout = b.post(&rp.url("/auth/logout")).await;
+
+    for (what, resp) in [
+        ("login", &login),
+        ("callback", &finish),
+        ("logout", &logout),
+        ("session", &session),
+    ] {
+        assert_eq!(resp.status, StatusCode::INTERNAL_SERVER_ERROR, "{what}");
+        assert_eq!(
+            resp.headers
+                .get("cache-control")
+                .map(|v| v.to_str().unwrap()),
+            Some("no-store"),
+            "{what}"
+        );
+    }
+}

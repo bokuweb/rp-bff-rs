@@ -100,7 +100,7 @@ token_type!(
 );
 token_type!(
     /// Key of a [`PendingLogin`] in a store: the SHA-256 of the
-    /// [`LoginSecret`] in the browser's login cookie. Neither the
+    /// secret in the browser's login cookie. Neither the
     /// authorization response nor the store holds what finishes the login.
     LoginKey
 );

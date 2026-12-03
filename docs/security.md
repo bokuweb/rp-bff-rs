@@ -15,9 +15,7 @@ rp-bff が従う仕様の要件を 1 つずつ挙げ、どう満たしている�
 
 ## 未達のまとめ
 
-重い順です。どれも、それだけでほかのユーザーのセッションや token を取れるものではありません。
-
-4. ID token の `azp` を確かめない。`aud` が自分だけでも、`azp` が別の client の ID token を受ける（OIDC Core §3.1.3.7 step 5、SHOULD）。openidconnect 4.1 はこの確認をしない
+今は未達の要件はありません。`cargo test --test security -- --ignored` で回るテストもありません。
 
 ## OAuth 2.0 Security BCP（RFC 9700）
 
@@ -91,7 +89,7 @@ rp-bff が従う仕様の要件を 1 つずつ挙げ、どう満たしている�
 | §3.1.3.7 step 2 MUST：`iss` が issuer と完全一致 | openidconnect の `IdTokenVerifier`（src/provider.rs:234）。`iss` の無い ID token は token response を読む段階で拒まれる | `tests/security.rs::an_id_token_from_another_issuer_is_rejected` |
 | §3.1.3.7 step 3 MUST：`aud` に client_id を含み、信頼しない別の audience を含まない | 同上。別の audience を信頼する関数は設定しない | `tests/security.rs::an_id_token_for_another_audience_is_rejected`、`tests/security.rs::an_id_token_with_an_untrusted_extra_audience_is_rejected` |
 | §3.1.3.7 step 4 SHOULD：拡張で `azp` が付くなら、その拡張に従って確かめる | N/A: そうした拡張を使わない | |
-| §3.1.3.7 step 5 SHOULD：`azp` があれば、自分の client_id であることを確かめる | **未達**。openidconnect 4.1 は `azp` を確かめない（`IdTokenVerifier::verify_claims` の step 4〜5 はコメントアウトされている） | `tests/security.rs::an_id_token_authorized_for_another_party_is_rejected` |
+| §3.1.3.7 step 5 SHOULD：`azp` があれば、自分の client_id であることを確かめる | openidconnect 4.1 は `azp` を確かめない（`IdTokenVerifier::verify_claims` の step 4〜5 はコメントアウトされている）ので、自分で確かめる。`azp` があれば client_id と一致しなければならず、`aud` が複数なら `azp` が無ければならない（src/provider.rs:262） | `tests/security.rs::an_id_token_authorized_for_another_party_is_rejected`、`src/provider.rs::azp_must_be_this_client_and_present_for_several_audiences` |
 | §3.1.3.7 step 6 MUST、MAY：署名を issuer の鍵で確かめる（token endpoint から受けたなら TLS で代えてもよい） | 代えずに JWKS で確かめる。鍵が見つからなければ JWKS を 1 回だけ取り直す（src/provider.rs:205） | `tests/security.rs::an_id_token_with_a_bad_signature_is_rejected`、`tests/security.rs::an_id_token_signed_by_an_unknown_key_is_rejected_after_one_refetch`、`tests/bff.rs::login_survives_key_rotation` |
 | §3.1.3.7 step 7 SHOULD、step 8：`alg` は RS256 か登録したもの。MAC は client secret を鍵にする | RS256 だけを許す（src/provider.rs:239）。public client の verifier なので、HMAC を client secret で確かめず拒む | `tests/security.rs::an_id_token_signed_with_the_client_secret_is_rejected`、`tests/security.rs::an_unsigned_id_token_is_rejected` |
 | §3.1.3.7 step 9 MUST：今が `exp` より前 | `IdTokenVerifier`。`exp` の無い ID token は token response を読む段階で拒まれる | `tests/security.rs::an_expired_id_token_is_rejected` |

@@ -76,6 +76,10 @@ pub enum ProviderError {
     TokenType(String),
     #[error("ID token: {0}")]
     IdToken(#[source] ClaimsVerificationError),
+    #[error(
+        "ID token: azp is {0:?}, but it must be this client when present, and present when there are several audiences"
+    )]
+    Azp(Option<String>),
     #[error("fetching the JWKS: {0}")]
     Jwks(String),
 }
@@ -231,7 +235,7 @@ impl Provider {
         })
     }
 
-    /// Checks signature, `iss`, `aud`, `exp` and `nonce`. When the signing key
+    /// Checks signature, `iss`, `aud`, `azp`, `exp` and `nonce`. When the signing key
     /// is not in the cached JWKS the OP may have rotated it, so the JWKS is
     /// fetched once more and the check repeated.
     pub async fn verify(
@@ -240,7 +244,7 @@ impl Provider {
         nonce: &str,
     ) -> Result<CoreIdTokenClaims, ProviderError> {
         let nonce = Nonce::new(nonce.to_owned());
-        match self.verify_once(id_token, &nonce) {
+        let claims = match self.verify_once(id_token, &nonce) {
             Err(ClaimsVerificationError::SignatureVerification(
                 SignatureVerificationError::NoMatchingKey,
             )) => {
@@ -252,7 +256,11 @@ impl Provider {
             }
             result => result,
         }
-        .map_err(ProviderError::IdToken)
+        .map_err(ProviderError::IdToken)?;
+        let audiences: Vec<&str> = claims.audiences().iter().map(|a| a.as_str()).collect();
+        let azp = claims.authorized_party().map(|c| c.as_str());
+        check_azp(&audiences, azp, self.client_id.as_str())?;
+        Ok(claims)
     }
 
     fn verify_once(
@@ -270,5 +278,33 @@ impl Provider {
         )
         .set_allowed_algs([CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256]);
         id_token.claims(&verifier, nonce).cloned()
+    }
+}
+
+/// OIDC Core 3.1.3.7 steps 4 and 5, which openidconnect leaves out: `azp`,
+/// when present, must be this client, and must be present when `aud` has
+/// several values. Extra audiences are refused before this (none is trusted).
+fn check_azp(audiences: &[&str], azp: Option<&str>, client_id: &str) -> Result<(), ProviderError> {
+    match azp {
+        Some(azp) if azp == client_id => Ok(()),
+        None if audiences.len() <= 1 => Ok(()),
+        other => Err(ProviderError::Azp(other.map(str::to_owned))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn azp_must_be_this_client_and_present_for_several_audiences() {
+        let ok = |aud: &[&str], azp| check_azp(aud, azp, "me").is_ok();
+        assert!(ok(&["me"], None));
+        assert!(ok(&["me"], Some("me")));
+        assert!(ok(&["me", "me"], Some("me")));
+        assert!(!ok(&["me"], Some("other")));
+        assert!(!ok(&["me"], Some("")));
+        assert!(!ok(&["me", "me"], None));
+        assert!(!ok(&["me", "other"], Some("other")));
     }
 }

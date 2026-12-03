@@ -313,10 +313,29 @@ async fn an_id_token_with_an_untrusted_extra_audience_is_rejected() {
 }
 
 #[tokio::test]
-#[ignore = "finding: an ID token whose azp names another client is accepted (OIDC Core 3.1.3.7 step 5)"]
 async fn an_id_token_authorized_for_another_party_is_rejected() {
     let rp = Rp::start(Opts::default()).await;
     id_token_is_rejected(&rp, |b| b.claims_patch = json!({"azp": "another-client"})).await;
+    // Several audiences need an azp, even when they are all this client.
+    let rp = Rp::start(Opts::default()).await;
+    id_token_is_rejected(&rp, |b| {
+        b.claims_patch = json!({"aud": [CLIENT_ID, CLIENT_ID]})
+    })
+    .await;
+
+    for claims in [
+        json!({"azp": CLIENT_ID}),
+        json!({"aud": [CLIENT_ID, CLIENT_ID], "azp": CLIENT_ID}),
+    ] {
+        let rp = Rp::start(Opts::default()).await;
+        rp.op.set(|b| b.claims_patch = claims.clone());
+        let mut b = Browser::new();
+        assert_eq!(
+            rp.login(&mut b, None).await.status,
+            StatusCode::SEE_OTHER,
+            "{claims}"
+        );
+    }
 }
 
 #[tokio::test]

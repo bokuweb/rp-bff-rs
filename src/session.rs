@@ -8,6 +8,7 @@ use std::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// Milliseconds since the Unix epoch. Expiry is compared against this by the
 /// core, never delegated to the store.
@@ -88,9 +89,27 @@ token_type!(
     SessionId
 );
 token_type!(
-    /// The OAuth `state`; key of a [`PendingLogin`] and value of the login cookie.
+    /// The OAuth `state`. It travels in URLs, so it only matches a response
+    /// to its login; it never finishes one.
     LoginState
 );
+token_type!(
+    /// What, besides the `state`, the store-mode login cookie holds. It
+    /// never appears in a URL; whoever finishes the login must present it.
+    LoginSecret
+);
+token_type!(
+    /// Key of a [`PendingLogin`] in a store: the SHA-256 of the
+    /// [`LoginSecret`] in the browser's login cookie. Neither the
+    /// authorization response nor the store holds what finishes the login.
+    LoginKey
+);
+
+impl LoginKey {
+    pub(crate) fn of(secret: &LoginSecret) -> Self {
+        Self(URL_SAFE_NO_PAD.encode(Sha256::digest(secret.as_str())))
+    }
+}
 
 /// Where to send the browser after login. Always a path on this site.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

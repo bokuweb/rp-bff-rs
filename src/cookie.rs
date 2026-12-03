@@ -15,7 +15,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::RngCore;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::session::PendingLogin;
+use crate::session::{LoginSecret, LoginState, PendingLogin};
 
 pub(crate) const SESSION_COOKIE: &str = "__Host-bff-session";
 const LOGIN_COOKIE_PREFIX: &str = "__Host-bff-login-";
@@ -191,6 +191,29 @@ pub(crate) fn open<T: DeserializeOwned>(keys: &CookieKeys, aad: &str, sealed: &s
 pub(crate) struct SealedLogin {
     pub state: String,
     pub login: PendingLogin,
+}
+
+/// What the login cookie holds in store mode: `<state>.<secret>`. The state
+/// picks the login the response is for; the secret, which no URL carries,
+/// is what the store keys it by (hashed), so a cookie built from an
+/// intercepted callback URL finds nothing.
+pub(crate) struct LoginTicket {
+    pub state: LoginState,
+    pub secret: LoginSecret,
+}
+
+impl LoginTicket {
+    pub fn encode(&self) -> String {
+        format!("{}.{}", self.state.as_str(), self.secret.as_str())
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let (state, secret) = value.split_once('.')?;
+        Some(Self {
+            state: LoginState::parse(state)?,
+            secret: LoginSecret::parse(secret)?,
+        })
+    }
 }
 
 /// One cookie per login, so a second login in the same browser does not
@@ -604,6 +627,27 @@ mod tests {
             )),
             Vec::<&str>::new()
         );
+    }
+
+    #[test]
+    fn a_login_ticket_round_trips_and_needs_both_parts() {
+        let ticket = LoginTicket {
+            state: LoginState::generate(),
+            secret: LoginSecret::generate(),
+        };
+        let value = ticket.encode();
+        let back = LoginTicket::parse(&value).unwrap();
+        assert_eq!(back.state, ticket.state);
+        assert_eq!(back.secret, ticket.secret);
+        let state = ticket.state.as_str();
+        for bad in [
+            state.to_owned(),
+            format!("{state}."),
+            format!("{state}.x"),
+            format!(".{state}"),
+        ] {
+            assert!(LoginTicket::parse(&bad).is_none(), "{bad}");
+        }
     }
 
     #[test]

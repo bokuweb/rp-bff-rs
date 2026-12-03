@@ -14,7 +14,7 @@ pub use dynamodb::DynamoStore;
 #[cfg(feature = "postgres")]
 pub use postgres::PostgresStore;
 
-use crate::session::{LoginState, PendingLogin, Session, SessionId, UnixMillis};
+use crate::session::{LoginKey, PendingLogin, Session, SessionId, UnixMillis};
 
 #[derive(Debug, thiserror::Error)]
 #[error("session store: {0}")]
@@ -24,10 +24,10 @@ pub struct StoreError(#[source] pub Box<dyn std::error::Error + Send + Sync>);
 /// use its own TTL only to clean up, which can lag behind.
 #[async_trait]
 pub trait SessionStore: Send + Sync {
-    async fn put_login(&self, state: &LoginState, login: PendingLogin) -> Result<(), StoreError>;
+    async fn put_login(&self, key: &LoginKey, login: PendingLogin) -> Result<(), StoreError>;
 
     /// Get and delete in one atomic step, so a callback can be used once.
-    async fn take_login(&self, state: &LoginState) -> Result<Option<PendingLogin>, StoreError>;
+    async fn take_login(&self, key: &LoginKey) -> Result<Option<PendingLogin>, StoreError>;
 
     async fn put_session(&self, id: &SessionId, session: Session) -> Result<(), StoreError>;
 
@@ -109,15 +109,15 @@ impl MemoryStore {
 
 #[async_trait]
 impl SessionStore for MemoryStore {
-    async fn put_login(&self, state: &LoginState, login: PendingLogin) -> Result<(), StoreError> {
+    async fn put_login(&self, key: &LoginKey, login: PendingLogin) -> Result<(), StoreError> {
         self.lock()
             .logins
-            .insert(state.as_str(), login, UnixMillis::now());
+            .insert(key.as_str(), login, UnixMillis::now());
         Ok(())
     }
 
-    async fn take_login(&self, state: &LoginState) -> Result<Option<PendingLogin>, StoreError> {
-        Ok(self.lock().logins.map.remove(state.as_str()))
+    async fn take_login(&self, key: &LoginKey) -> Result<Option<PendingLogin>, StoreError> {
+        Ok(self.lock().logins.map.remove(key.as_str()))
     }
 
     async fn put_session(&self, id: &SessionId, session: Session) -> Result<(), StoreError> {
@@ -173,7 +173,7 @@ mod tests {
         let store = MemoryStore::new();
         for _ in 0..10 {
             store
-                .put_login(&LoginState::generate(), expired_login())
+                .put_login(&LoginKey::generate(), expired_login())
                 .await
                 .unwrap();
         }
@@ -185,12 +185,12 @@ mod tests {
         let store = MemoryStore::new();
         for _ in 0..SWEEP_MIN {
             store
-                .put_login(&LoginState::generate(), expired_login())
+                .put_login(&LoginKey::generate(), expired_login())
                 .await
                 .unwrap();
         }
         store
-            .put_login(&LoginState::generate(), login())
+            .put_login(&LoginKey::generate(), login())
             .await
             .unwrap();
         assert_eq!(store.lock().logins.map.len(), 1);
@@ -201,18 +201,18 @@ mod tests {
         let store = MemoryStore::new();
         for _ in 0..SWEEP_MIN {
             store
-                .put_login(&LoginState::generate(), login())
+                .put_login(&LoginKey::generate(), login())
                 .await
                 .unwrap();
         }
         // The sweep found nothing to remove, so the next one waits.
         store
-            .put_login(&LoginState::generate(), login())
+            .put_login(&LoginKey::generate(), login())
             .await
             .unwrap();
         for _ in 0..SWEEP_MIN / 2 {
             store
-                .put_login(&LoginState::generate(), expired_login())
+                .put_login(&LoginKey::generate(), expired_login())
                 .await
                 .unwrap();
         }
@@ -222,10 +222,10 @@ mod tests {
     #[tokio::test]
     async fn take_login_returns_it_once() {
         let store = MemoryStore::new();
-        let state = LoginState::generate();
-        store.put_login(&state, login()).await.unwrap();
-        assert!(store.take_login(&state).await.unwrap().is_some());
-        assert!(store.take_login(&state).await.unwrap().is_none());
+        let key = LoginKey::generate();
+        store.put_login(&key, login()).await.unwrap();
+        assert!(store.take_login(&key).await.unwrap().is_some());
+        assert!(store.take_login(&key).await.unwrap().is_none());
     }
 
     #[tokio::test]

@@ -29,10 +29,15 @@ async fn happy_path(mode) {
     let login_cookie_name = login_cookie_name(&q["state"]);
     let login_cookie = login.set_cookie(&login_cookie_name).expect("login cookie");
     match mode {
-        Mode::Store => assert!(
-            login_cookie.starts_with(&format!("{login_cookie_name}={}", q["state"])),
-            "{login_cookie}"
-        ),
+        Mode::Store => {
+            // `<state>.<secret>`, and the secret is in no URL.
+            let value = login_cookie.split(';').next().unwrap();
+            let secret = value
+                .strip_prefix(&format!("{login_cookie_name}={}.", q["state"]))
+                .unwrap_or_else(|| panic!("{login_cookie}"));
+            assert_eq!(secret.len(), 43, "{login_cookie}");
+            assert!(!authorize_url.contains(secret), "{authorize_url}");
+        }
         Mode::Cookie => assert!(
             login_cookie.starts_with(&format!("{login_cookie_name}="))
                 && !login_cookie.contains(&q["state"]),

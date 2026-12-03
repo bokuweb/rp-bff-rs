@@ -32,7 +32,7 @@ rp-bff が従う仕様の要件を 1 つずつ挙げ、どう満たしている�
 | §2.1 MUST（AS）：redirect URI の完全一致、資格情報を転送しない | N/A: AS の要件 | |
 | §2.1.1 MUST：code の injection を PKCE か nonce で防ぐ | ログインごとに S256 の PKCE と nonce を作り、`PendingLogin` に入れる（src/provider.rs:163、src/lib.rs:172） | `tests/security.rs::an_injected_code_fails_the_pkce_check`、`tests/bff.rs::id_token_with_wrong_nonce_is_rejected` |
 | §2.1.1 RECOMMENDED：confidential client も PKCE を使う | 常に `code_challenge_method=S256` | `tests/bff.rs::happy_path` |
-| §2.1.1 MUST：PKCE の challenge と nonce は取引ごとに作り、client とブラウザに結び付ける | 取引ごとに作り、`state` をキーにした `PendingLogin`（store）か、そのログインの login Cookie（cookie）に入れる | `tests/security.rs::each_login_uses_a_fresh_state_nonce_and_pkce_verifier`、`tests/security.rs::an_injected_code_fails_the_pkce_check` |
+| §2.1.1 MUST：PKCE の challenge と nonce は取引ごとに作り、client とブラウザに結び付ける | 取引ごとに作り、`PendingLogin` に入れる。store：キーは login Cookie にだけある secret の SHA-256 で、URL の `state` からは引けない（src/lib.rs:247）。cookie：そのログインの login Cookie に封じる。どちらも、callback の URL だけを持つ別のブラウザは verifier を使えない | `tests/security.rs::each_login_uses_a_fresh_state_nonce_and_pkce_verifier`、`tests/security.rs::an_injected_code_fails_the_pkce_check`、`tests/security.rs::an_intercepted_callback_url_is_not_redeemed_by_another_browser`、`src/cookie.rs::a_login_ticket_round_trips_and_needs_both_parts` |
 | §2.1.1 SHOULD：verifier を漏らさない方式（S256）を使う | S256 だけ。discovery が `plain` しか出していなくても S256 で送る | `tests/bff.rs::happy_path`、`tests/security.rs::discovery_offering_only_plain_pkce_does_not_downgrade` |
 | §2.1.1、§4.8.2 MUST（AS）：PKCE を強制し、downgrade を防ぐ | N/A: AS の要件 | |
 | §2.1.2 SHOULD NOT、§4.1.3 SHOULD：implicit を使わず code だけを使う | `response_type=code` だけ（src/provider.rs:169） | `tests/bff.rs::happy_path` |

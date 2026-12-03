@@ -15,8 +15,8 @@ use async_trait::async_trait;
 use axum::http::StatusCode;
 use common::*;
 use rp_bff::{
-    Bff, ClientAuth, Config, Deployment, LoginState, MemoryStore, PendingLogin, ProviderError,
-    ReturnTo, Session, SessionId, SessionStore, StoreError, UnixMillis,
+    Bff, ClientAuth, Config, Deployment, LoginKey, LoginState, MemoryStore, PendingLogin,
+    ProviderError, ReturnTo, Session, SessionId, SessionStore, StoreError, UnixMillis,
 };
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -574,7 +574,8 @@ fn debug_output_of_logins_and_sessions_holds_no_secret() {
     };
     let id = SessionId::generate();
     let state = LoginState::generate();
-    let shown = format!("{login:?} {session:?} {id:?} {state:?}");
+    let key = LoginKey::generate();
+    let shown = format!("{login:?} {session:?} {id:?} {state:?} {key:?}");
     for secret in [
         "NONCE-SECRET",
         "VERIFIER-SECRET",
@@ -582,6 +583,7 @@ fn debug_output_of_logins_and_sessions_holds_no_secret() {
         "ACCESS-TOKEN-SECRET",
         id.as_str(),
         state.as_str(),
+        key.as_str(),
     ] {
         assert!(!shown.contains(secret), "{secret} in {shown}");
     }
@@ -633,12 +635,12 @@ struct Recording {
 
 #[async_trait]
 impl SessionStore for Recording {
-    async fn put_login(&self, state: &LoginState, login: PendingLogin) -> Result<(), StoreError> {
+    async fn put_login(&self, key: &LoginKey, login: PendingLogin) -> Result<(), StoreError> {
         self.logins.lock().unwrap().push(login.expires_at);
-        self.inner.put_login(state, login).await
+        self.inner.put_login(key, login).await
     }
-    async fn take_login(&self, state: &LoginState) -> Result<Option<PendingLogin>, StoreError> {
-        self.inner.take_login(state).await
+    async fn take_login(&self, key: &LoginKey) -> Result<Option<PendingLogin>, StoreError> {
+        self.inner.take_login(key).await
     }
     async fn put_session(&self, id: &SessionId, session: Session) -> Result<(), StoreError> {
         self.sessions.lock().unwrap().push(session.expires_at);
@@ -819,13 +821,13 @@ impl Failing {
 
 #[async_trait]
 impl SessionStore for Failing {
-    async fn put_login(&self, state: &LoginState, login: PendingLogin) -> Result<(), StoreError> {
+    async fn put_login(&self, key: &LoginKey, login: PendingLogin) -> Result<(), StoreError> {
         self.check()?;
-        self.inner.put_login(state, login).await
+        self.inner.put_login(key, login).await
     }
-    async fn take_login(&self, state: &LoginState) -> Result<Option<PendingLogin>, StoreError> {
+    async fn take_login(&self, key: &LoginKey) -> Result<Option<PendingLogin>, StoreError> {
         self.check()?;
-        self.inner.take_login(state).await
+        self.inner.take_login(key).await
     }
     async fn put_session(&self, id: &SessionId, session: Session) -> Result<(), StoreError> {
         self.check()?;
@@ -879,4 +881,41 @@ async fn store_mode_a_failing_store_gets_a_500_that_is_not_cached() {
             "{what}"
         );
     }
+}
+
+// The login cookie binds the login to the browser that started it.
+
+both_modes! {
+async fn an_intercepted_callback_url_is_not_redeemed_by_another_browser(mode) {
+    // The authorization response (code, state and iss) leaks before the
+    // victim's browser uses it: a log, a proxy, a referrer. Whatever the
+    // URL tells, a cookie built from it must not finish the login.
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut victim = Browser::new();
+    let (login, callback) = rp.begin(&mut victim, Some("/victim")).await;
+    let (name, _) = login_cookie(&login);
+    let q = query(&callback);
+    let state = &q["state"];
+    let forged = [
+        state.clone(),
+        format!("{state}.{}", LoginState::generate().as_str()),
+        format!("{state}.{}.{}", LoginState::generate().as_str(), u64::MAX),
+    ];
+    for value in &forged {
+        let mut attacker = Browser::new();
+        attacker.set_cookie(&rp.base, &name, value);
+        assert_generic_400(&attacker.get(&callback).await);
+        assert_eq!(
+            attacker.get(&rp.url("/me")).await.status,
+            StatusCode::UNAUTHORIZED,
+            "{mode:?}: {value}"
+        );
+    }
+    assert!(rp.op.token_requests().is_empty(), "{mode:?}: the code was exchanged");
+
+    // The attempts did not use up the victim's login.
+    let done = victim.get(&callback).await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{mode:?}: {}", done.body);
+    assert_eq!(done.location(), "/victim");
+}
 }

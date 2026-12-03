@@ -885,6 +885,20 @@ pub fn query(url: &str) -> std::collections::HashMap<String, String> {
         .collect()
 }
 
+/// The login cookie a `/auth/login` response sets, as (name, value).
+pub fn login_cookie(login: &Resp) -> (String, String) {
+    login
+        .set_cookies()
+        .into_iter()
+        .filter(|l| l.starts_with(LOGIN_COOKIE_PREFIX) && !l.contains("Max-Age=0"))
+        .map(|l| {
+            let (name, value) = l.split(';').next().unwrap().split_once('=').unwrap();
+            (name.to_owned(), value.to_owned())
+        })
+        .next()
+        .unwrap_or_else(|| panic!("no login cookie in {:?}", login.set_cookies()))
+}
+
 pub fn login_cookie_name(state: &str) -> String {
     format!("{LOGIN_COOKIE_PREFIX}{}", &state[..8])
 }

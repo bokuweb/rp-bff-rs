@@ -2,7 +2,7 @@
 //!
 //! | pk | data | ttl |
 //! |---|---|---|
-//! | `login#<state>` | JSON of `PendingLogin` | epoch seconds of `expires_at` |
+//! | `login#<key>` | JSON of `PendingLogin` | epoch seconds of `expires_at` |
 //! | `session#<id>` | JSON of `Session` | epoch seconds of `expires_at` |
 //!
 //! `ttl` exists only so DynamoDB's TTL feature can clean up. The crate checks
@@ -11,7 +11,7 @@
 use std::{collections::HashMap, time::Duration};
 
 use super::{SessionStore, StoreError};
-use crate::session::{LoginState, PendingLogin, Session, SessionId, UnixMillis};
+use crate::session::{LoginKey, PendingLogin, Session, SessionId, UnixMillis};
 use async_trait::async_trait;
 use aws_sdk_dynamodb::{
     Client,
@@ -183,8 +183,8 @@ impl DynamoStore {
     }
 }
 
-fn login_key(state: &LoginState) -> String {
-    format!("login#{}", state.as_str())
+fn login_key(key: &LoginKey) -> String {
+    format!("login#{}", key.as_str())
 }
 
 fn session_key(id: &SessionId) -> String {
@@ -230,20 +230,20 @@ fn store_error<E: std::error::Error + Send + Sync + 'static>(e: E) -> StoreError
 
 #[async_trait]
 impl SessionStore for DynamoStore {
-    async fn put_login(&self, state: &LoginState, login: PendingLogin) -> Result<(), StoreError> {
-        self.put(login_key(state), &login, login.expires_at).await
+    async fn put_login(&self, key: &LoginKey, login: PendingLogin) -> Result<(), StoreError> {
+        self.put(login_key(key), &login, login.expires_at).await
     }
 
     /// One `DeleteItem` that returns the old item. Of two concurrent callbacks
-    /// for the same state, DynamoDB hands the item to only one. The condition
+    /// for the same login, DynamoDB hands the item to only one. The condition
     /// makes the loser fail instead of deleting nothing, which DynamoDB Local
     /// needs to stay exclusive under concurrency.
-    async fn take_login(&self, state: &LoginState) -> Result<Option<PendingLogin>, StoreError> {
+    async fn take_login(&self, key: &LoginKey) -> Result<Option<PendingLogin>, StoreError> {
         let out = self
             .client
             .delete_item()
             .table_name(&self.table)
-            .key(PK, AttributeValue::S(login_key(state)))
+            .key(PK, AttributeValue::S(login_key(key)))
             .condition_expression("attribute_exists(#pk)")
             .expression_attribute_names("#pk", PK)
             .return_values(ReturnValue::AllOld)

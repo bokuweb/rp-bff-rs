@@ -2,7 +2,7 @@
 //!
 //! | kind | key | data | expires_at |
 //! |---|---|---|---|
-//! | `login` | `<state>` | JSON text of `PendingLogin` | `expires_at` in epoch milliseconds |
+//! | `login` | `<key>` | JSON text of `PendingLogin` | `expires_at` in epoch milliseconds |
 //! | `session` | `<id>` | JSON text of `Session` | `expires_at` in epoch milliseconds |
 //!
 //! `data` is `text`, not `jsonb`: `jsonb` rejects `\u0000`, which JSON allows
@@ -17,7 +17,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use sqlx::PgPool;
 
 use super::{SessionStore, StoreError};
-use crate::session::{LoginState, PendingLogin, Session, SessionId, UnixMillis};
+use crate::session::{LoginKey, PendingLogin, Session, SessionId, UnixMillis};
 
 const LOGIN: &str = "login";
 const SESSION: &str = "session";
@@ -149,19 +149,19 @@ fn decode<T: DeserializeOwned>(row: Option<(String,)>) -> Result<Option<T>, Stor
 
 #[async_trait]
 impl SessionStore for PostgresStore {
-    async fn put_login(&self, state: &LoginState, login: PendingLogin) -> Result<(), StoreError> {
-        self.put(LOGIN, state.as_str(), &login, login.expires_at)
+    async fn put_login(&self, key: &LoginKey, login: PendingLogin) -> Result<(), StoreError> {
+        self.put(LOGIN, key.as_str(), &login, login.expires_at)
             .await
     }
 
     /// One `DELETE … RETURNING`. Of two concurrent callbacks for the same
-    /// state, Postgres hands the row to only one.
-    async fn take_login(&self, state: &LoginState) -> Result<Option<PendingLogin>, StoreError> {
+    /// login, Postgres hands the row to only one.
+    async fn take_login(&self, key: &LoginKey) -> Result<Option<PendingLogin>, StoreError> {
         let row = sqlx::query_as(&format!(
             "DELETE FROM {} WHERE kind = '{LOGIN}' AND key = $1 RETURNING data",
             self.quoted()
         ))
-        .bind(state.as_str())
+        .bind(key.as_str())
         .fetch_optional(&self.pool)
         .await
         .map_err(store_error)?;

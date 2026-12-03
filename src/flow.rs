@@ -39,7 +39,7 @@ impl fmt::Display for Rejection {
         match self {
             Self::NoLoginCookie => f.write_str("no login cookie"),
             Self::UnreadableLoginCookie => f.write_str(
-                "the login cookie does not open (tampered, copied, or sealed with a retired key)",
+                "the login cookie does not read (tampered, copied, or sealed with a retired key)",
             ),
             Self::NoState => f.write_str("no state in the response"),
             Self::StateMismatch => f.write_str("state does not match the login cookie"),
@@ -68,12 +68,13 @@ pub fn match_state(cookie: Option<&str>, query: Option<&str>) -> Result<LoginSta
     LoginState::parse(query).ok_or(Rejection::StateMismatch)
 }
 
-/// Cookie mode: the login cookie must be there and must have opened.
-pub fn unseal_login<T>(cookie: Option<&str>, opened: Option<T>) -> Result<T, Rejection> {
-    match (cookie, opened) {
+/// The login cookie must be there and must have read: opened (cookie mode)
+/// or parsed (store mode).
+pub fn read_login_cookie<T>(cookie: Option<&str>, read: Option<T>) -> Result<T, Rejection> {
+    match (cookie, read) {
         (None, _) => Err(Rejection::NoLoginCookie),
         (Some(_), None) => Err(Rejection::UnreadableLoginCookie),
-        (Some(_), Some(opened)) => Ok(opened),
+        (Some(_), Some(read)) => Ok(read),
     }
 }
 

@@ -38,16 +38,19 @@ pub use axum::{AuthRejection, AuthSession};
 pub use config::{ClientAuth, Config, ConfigError};
 pub use cookie::{CookieKeys, KeyError};
 pub use provider::ProviderError;
-pub use session::{Deployment, LoginState, PendingLogin, ReturnTo, Session, SessionId, UnixMillis};
+pub use session::{
+    Deployment, LoginKey, LoginState, PendingLogin, ReturnTo, Session, SessionId, UnixMillis,
+};
 #[cfg(feature = "dynamodb")]
 pub use store::DynamoStore;
 #[cfg(feature = "postgres")]
 pub use store::PostgresStore;
 pub use store::{MemoryStore, SessionStore, StoreError};
 
-use cookie::{CookieChange, Presented, SealError, SealedLogin};
+use cookie::{CookieChange, LoginTicket, Presented, SealError, SealedLogin};
 use flow::{CallbackQuery, Rejection};
 use provider::Provider;
+use session::LoginSecret;
 
 /// Where the session lives.
 #[derive(Clone)]
@@ -178,15 +181,21 @@ impl Bff {
         };
         let (cookie_value, stale) = match storage {
             Storage::Store(store) => {
-                store.put_login(&state, login).await?;
-                // The value is only the state, so the order the browser sends
+                let secret = LoginSecret::generate();
+                store.put_login(&LoginKey::of(&secret), login).await?;
+                // The value has no time in it, so the order the browser sends
                 // them in (creation order, RFC 6265 5.4) is the only age known.
                 let stale = cookie::stale_logins(presented, |name, value| {
-                    let ok = LoginState::parse(value).is_some()
-                        && cookie::login_cookie_name(value).as_deref() == Some(name);
+                    let ok = LoginTicket::parse(value).is_some_and(|t| {
+                        cookie::login_cookie_name(t.state.as_str()).as_deref() == Some(name)
+                    });
                     ok.then_some(())
                 });
-                (state.as_str().to_owned(), stale)
+                let ticket = LoginTicket {
+                    state: state.clone(),
+                    secret,
+                };
+                (ticket.encode(), stale)
             }
             Storage::Cookie(keys) => {
                 let name = cookie::login_cookie_name(state.as_str())
@@ -230,12 +239,17 @@ impl Bff {
         let now = UnixMillis::now();
         let login = match storage {
             Storage::Store(store) => {
-                let state = flow::match_state(login_cookie, query.state.as_deref())?;
-                let login = match store.take_login(&state).await? {
+                let ticket = flow::read_login_cookie(
+                    login_cookie,
+                    login_cookie.and_then(LoginTicket::parse),
+                )?;
+                flow::match_state(Some(ticket.state.as_str()), query.state.as_deref())?;
+                let key = LoginKey::of(&ticket.secret);
+                let login = match store.take_login(&key).await? {
                     // Another deployment's login, in a shared store: it goes
                     // back for that deployment to finish.
                     Some(login) if login.deployment != *deployment => {
-                        store.put_login(&state, login).await?;
+                        store.put_login(&key, login).await?;
                         None
                     }
                     login => login,
@@ -251,7 +265,7 @@ impl Bff {
                             let aad = cookie::aad(&config.issuer, &config.client_id, name);
                             cookie::open::<SealedLogin>(keys, &aad, value)
                         });
-                let sealed = flow::unseal_login(login_cookie, opened)?;
+                let sealed = flow::read_login_cookie(login_cookie, opened)?;
                 flow::match_state(Some(&sealed.state), query.state.as_deref())?;
                 flow::accept_login(Some(sealed.login), now)?
             }

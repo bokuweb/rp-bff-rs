@@ -9,7 +9,7 @@
 use std::{sync::Arc, time::Duration};
 
 use rp_bff::{
-    Deployment, LoginState, MemoryStore, PendingLogin, ReturnTo, Session, SessionId, SessionStore,
+    Deployment, LoginKey, MemoryStore, PendingLogin, ReturnTo, Session, SessionId, SessionStore,
     UnixMillis,
 };
 
@@ -89,7 +89,7 @@ async fn claims_with_a_nul_character_round_trip(store: &dyn SessionStore) {
 }
 
 async fn take_login_returns_once(store: &dyn SessionStore) {
-    let state = LoginState::generate();
+    let state = LoginKey::generate();
     store.put_login(&state, login("n1")).await.unwrap();
     let taken = store.take_login(&state).await.unwrap().unwrap();
     assert_eq!(taken.nonce, "n1");
@@ -98,7 +98,7 @@ async fn take_login_returns_once(store: &dyn SessionStore) {
 }
 
 async fn concurrent_take_login_returns_exactly_one(store: Arc<dyn SessionStore>) {
-    let state = LoginState::generate();
+    let state = LoginKey::generate();
     store.put_login(&state, login("race")).await.unwrap();
     let tasks: Vec<_> = (0..32)
         .map(|_| {
@@ -114,7 +114,7 @@ async fn concurrent_take_login_returns_exactly_one(store: Arc<dyn SessionStore>)
 }
 
 async fn login_and_session_with_the_same_key_do_not_collide(store: &dyn SessionStore) {
-    let state = LoginState::generate();
+    let state = LoginKey::generate();
     let id = SessionId::parse(state.as_str()).unwrap();
 
     store.put_login(&state, login("shared")).await.unwrap();
@@ -143,7 +143,7 @@ async fn unknown_keys_are_none(store: &dyn SessionStore) {
     );
     assert!(
         store
-            .take_login(&LoginState::generate())
+            .take_login(&LoginKey::generate())
             .await
             .unwrap()
             .is_none()
@@ -375,7 +375,7 @@ mod postgres {
         store.migrate().await.unwrap();
 
         let past = UnixMillis(1);
-        let (old_state, live_state) = (LoginState::generate(), LoginState::generate());
+        let (old_state, live_state) = (LoginKey::generate(), LoginKey::generate());
         let (old_id, live_id) = (SessionId::generate(), SessionId::generate());
         store
             .put_login(

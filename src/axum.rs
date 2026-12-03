@@ -17,7 +17,7 @@ use crate::{
     Bff, CallbackError,
     config::{LOGIN_PATH, LOGOUT_PATH, SESSION_PATH},
     cookie::{CookieChange, Presented},
-    flow::CallbackQuery,
+    flow::{self, CallbackQuery},
     session::{ReturnTo, Session, UnixMillis},
 };
 
@@ -221,6 +221,11 @@ async fn callback(
 }
 
 async fn logout(State(bff): State<Bff>, headers: HeaderMap) -> Response {
+    let header = |name| headers.get(name).map(HeaderValue::as_bytes);
+    if !flow::logout_allowed(header("sec-fetch-site"), header("origin"), bff.origin()) {
+        warn!("logout refused: the request is not from the app's own origin");
+        return no_store((StatusCode::FORBIDDEN, "cross-origin logout refused").into_response());
+    }
     let presented = presented(&headers);
     let cookies = set_cookies(bff.logout_cookies(&presented));
     match bff.logout(&presented).await {

@@ -37,7 +37,7 @@ let app: axum::Router = axum::Router::<Bff>::new()
 |---|---|
 | `GET /auth/login?return_to=/path` | OP の authorize へ 303。`return_to` はサイト内の 512 バイトまでのパスだけを受け、それ以外は `/` にする |
 | `GET <redirect_uri のパス>` | code を token に交換し、新しいセッションを作って `return_to` へ 303。失敗は理由を区別しない 400（理由は `tracing` に出す） |
-| `POST /auth/logout` | セッションを消し、OP の `end_session_endpoint` へ 303（RP-Initiated Logout 1.0） |
+| `POST /auth/logout` | セッションを消し、OP の `end_session_endpoint` へ 303（RP-Initiated Logout 1.0）。アプリ自身のオリジンからの POST（`Sec-Fetch-Site: same-origin`、それが無ければ `Origin`）だけを受け、ほかは 403 |
 | `GET /auth/session` | `{"sub": …, "claims": {…}}`。セッションが無ければ 401 |
 
 アプリが自分の state を持つときは、`FromRef` で `Bff` を取り出せるようにします。
@@ -60,7 +60,7 @@ let app = Router::new()
 
 アプリのハンドラは `AuthSession` を引数に取れば、ログインしていないときに 401 を返せます。`AuthSession::session()` から ID token の claims を、`AuthSession::access_token()` から access token を読めます。access token は期限を過ぎると `None` になります（セッションは残ります）。
 
-別サイトからの `POST /auth/logout` は Cookie を運ばないので、`id_token_hint` なしで OP の `end_session_endpoint` へ送り返すだけです（確認を出すかは OP が決めます）。また `AuthSession` の後ろの route は CSRF 対策を SameSite=Lax だけに頼るので、状態を変える route では `Sec-Fetch-Site` やカスタムヘッダーなども確かめてください。
+`POST /auth/logout` は、ほかのオリジンから（兄弟のサブドメインを含む）なら 403 を返し、セッションも Cookie も変えません。`fetch` で呼ぶときも、ブラウザが付ける `Sec-Fetch-Site` と `Origin` のままで通ります。一方 `AuthSession` の後ろの route は CSRF 対策を SameSite=Lax だけに頼るので、状態を変える route では `Sec-Fetch-Site` やカスタムヘッダーなども確かめてください。
 
 client の認証は既定で `client_secret_basic` です。`Config::client_auth(ClientAuth::Post)` で `client_secret_post` にできます。
 

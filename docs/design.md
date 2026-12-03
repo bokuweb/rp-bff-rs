@@ -67,14 +67,14 @@ store を使わず、store に置くはずのものを AES-256-GCM で暗号化�
    5. code を `code_verifier` 付きで token endpoint に交換する（client の認証は `client_secret_basic` か `client_secret_post`）
    6. ID token の署名（RS256）、`iss`、`aud`、`exp`、`nonce` を確かめる。署名の鍵が JWKS に無いときは、JWKS を 1 回だけ取り直して確かめ直す（OP の鍵の更新に追従するため）
    7. 新しい `SessionId` でセッションを作る（セッション固定の対策）。前のセッションの Cookie があれば、そのセッションは消す。そのログインの login Cookie だけを消し（ほかのログインの Cookie は残す）、`return_to` へ 303
-3. `POST /auth/logout`：セッションを消して Cookie を消す。discovery に `end_session_endpoint` があれば、`id_token_hint`、`client_id`、`post_logout_redirect_uri` を付けてそこへ 303（RP-Initiated Logout 1.0）。無ければ `post_logout_redirect_uri` か `/` へ 303。GET にしないのは、`<img>` などで勝手にログアウトさせないため
+3. `POST /auth/logout`：`Sec-Fetch-Site: same-origin` か、それが無ければアプリ自身の `Origin`（`redirect_uri` のオリジン）が付いていなければ 403 で、何も変えない。付いていれば、セッションを消して Cookie を消す。discovery に `end_session_endpoint` があれば、`id_token_hint`、`client_id`、`post_logout_redirect_uri` を付けてそこへ 303（RP-Initiated Logout 1.0）。無ければ `post_logout_redirect_uri` か `/` へ 303。GET にしないのは、`<img>` などで勝手にログアウトさせないため
 4. `GET /auth/session`：`{"sub": …, "claims": {…}}` を返す。無ければ 401。`Cache-Control: no-store`
 
 callback で失敗したときの応答は、理由を区別しない 400 にします。理由は `tracing` で残します。
 
 ### CSRF についての注意
 
-- 別サイトからの `POST /auth/logout` は Cookie を運ばない（SameSite=Lax）ので、`id_token_hint` を付けずに OP の `end_session_endpoint` へ送り返すだけです。確認を出すかどうかは OP が決めます
+- `POST /auth/logout` は、ほかのオリジンからなら 403 にします。別サイトからの POST は SameSite=Lax の Cookie を運びませんが、同じサイトの別のオリジン（兄弟のサブドメイン）からの POST は運ぶので、SameSite だけではログアウトを強いられます。`Sec-Fetch-Site: same-origin` を求め、それを送らないブラウザでは `Origin` がアプリ自身のものであることを求めます。アプリの logout のフォームは、ふつうの `<form method="post" action="/auth/logout">` で通ります
 - `AuthSession` の後ろにあるアプリの route は、CSRF 対策を SameSite=Lax だけに頼っています。状態を変える route では、`Sec-Fetch-Site` やカスタムヘッダーなども確かめてください
 
 ## 入れないもの（v1）

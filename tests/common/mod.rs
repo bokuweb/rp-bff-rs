@@ -556,6 +556,17 @@ impl Browser {
         self.send(req, url).await
     }
 
+    /// A form POST from a page of `url`'s own origin, with the
+    /// `Origin` and `Sec-Fetch-Site` a browser sends with it.
+    pub async fn submit(&mut self, url: &str) -> Resp {
+        let origin = Url::parse(url).unwrap().origin().ascii_serialization();
+        self.post_with(
+            url,
+            &[("origin", &origin), ("sec-fetch-site", "same-origin")],
+        )
+        .await
+    }
+
     /// A POST from the jar, with these extra request headers.
     pub async fn post_with(&mut self, url: &str, headers: &[(&str, &str)]) -> Resp {
         let mut req = self.client.post(url);

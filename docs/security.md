@@ -17,7 +17,6 @@ rp-bff が従う仕様の要件を 1 つずつ挙げ、どう満たしている�
 
 重い順です。どれも、それだけでほかのユーザーのセッションや token を取れるものではありません。
 
-2. `POST /auth/logout` の CSRF 対策が SameSite=Lax だけ。同じサイトの別のオリジン（兄弟のサブドメイン）のページは Cookie 付きで POST でき、セッションを終えられる（強制ログアウト。browser-based-apps §6.1.3.3、ASVS V13.2.3）
 3. token response の `token_type` を確かめない。`Bearer` 以外（`DPoP` など）でも受け、`AuthSession::access_token()` でアプリに渡す（OIDC Core §3.1.3.5、RFC 6749 §7.1）
 4. ID token の `azp` を確かめない。`aud` が自分だけでも、`azp` が別の client の ID token を受ける（OIDC Core §3.1.3.7 step 5、SHOULD）。openidconnect 4.1 はこの確認をしない
 
@@ -125,7 +124,7 @@ rp-bff が従う仕様の要件を 1 つずつ挙げ、どう満たしている�
 | §2 MUST、SHOULD：`post_logout_redirect_uri` は登録した値で、https を使う | 設定の値だけを送り、リクエストからは変えられない。https か loopback の http だけ | `tests/bff.rs::logout_ends_the_session_and_redirects_to_the_op`、`tests/security.rs::the_logout_target_cannot_be_steered_by_the_request`、`tests/security.rs::config_requires_https_except_for_loopback` |
 | §2：OP に送る前に RP のセッションを終える | store ではセッションを消し、Cookie を消してから 303（src/lib.rs:392） | `tests/bff.rs::logout_ends_the_session_and_redirects_to_the_op` |
 | §2.1：`end_session_endpoint` は discovery から得る | 無ければ `post_logout_redirect_uri` か `/` へ送る（src/lib.rs:410） | `tests/security.rs::logout_without_an_end_session_endpoint_goes_to_the_post_logout_uri` |
-| §4 MUST：ログアウトの要求は第三者に起こされうるので、確かめられない情報に頼らない | POST だけ。別サイトからの POST は Cookie を運ばないので、`id_token_hint` なしで OP に送るだけで、Cookie も変えない | `tests/bff.rs::a_logout_without_a_session_cookie_touches_no_cookie`、`tests/bff.rs::logout_ends_the_session_and_redirects_to_the_op` |
+| §4 MUST：ログアウトの要求は第三者に起こされうるので、確かめられない情報に頼らない | POST だけで、`Sec-Fetch-Site: same-origin` か、`Sec-Fetch-Site` が無ければアプリ自身の `Origin`（`redirect_uri` のオリジン）が付いた POST だけを受け、ほかは Cookie も store も変えずに 403（src/flow.rs:120）。Cookie を運ばない POST は Cookie を変えない | `tests/bff.rs::a_logout_without_a_session_cookie_touches_no_cookie`、`tests/bff.rs::logout_ends_the_session_and_redirects_to_the_op`、`tests/security.rs::logout_from_another_origin_does_not_end_the_session`、`src/flow.rs::logout_needs_the_apps_own_origin` |
 
 ## JWT BCP（RFC 8725）
 
@@ -153,7 +152,7 @@ rp-bff が従う仕様の要件を 1 つずつ挙げ、どう満たしている�
 | §6.1.3.2 SHOULD：HTTP で置いたことを示す prefix（`__Host-Http-`） | 未対応: `__Host-` を使う。`__Host-Http-` は layered cookies の draft で、ブラウザの対応がまだ広くない | |
 | §6.1.3.2 SHOULD：token を入れる Cookie は暗号化する | cookie モードは AES-256-GCM で、AAD に Cookie の名前、issuer、client_id を入れる | `tests/bff.rs::cookie_mode_session_cookie_does_not_hold_the_session_in_clear`、`tests/bff.rs::cookie_mode_tampered_session_cookie_is_rejected`、`src/cookie.rs::aad_differs_by_name_issuer_and_client_id` |
 | §6.1.3.3 MUST：アプリの route の CSRF を適切に防ぐ | 未対応: アプリの route の CSRF 対策はアプリに任せ、README と docs/design.md に書いてある（examples/app は `Sec-Fetch-Site` と `Origin` を確かめる） | |
-| §6.1.3.3 MUST：ライブラリ自身の、状態を変える route の CSRF を防ぐ | **未達**。ログインの開始と callback は state と login Cookie で守るが、`POST /auth/logout` は SameSite=Lax だけに頼る。同じサイトの別のオリジンからの POST は Cookie を運び、セッションを終えられる | `tests/security.rs::logout_from_another_origin_does_not_end_the_session` |
+| §6.1.3.3 MUST：ライブラリ自身の、状態を変える route の CSRF を防ぐ | ログインの開始と callback は state と login Cookie で守る。`POST /auth/logout` は、`Sec-Fetch-Site: same-origin` か、`Sec-Fetch-Site` が無ければアプリ自身の `Origin`（`redirect_uri` のオリジン）が付いた POST だけを受け、ほかは Cookie も store も変えずに 403。同じサイトの別のオリジン（兄弟のサブドメイン）からの POST は SameSite=Lax の Cookie を運ぶので、SameSite だけには頼らない | `tests/security.rs::logout_from_another_origin_does_not_end_the_session`、`src/flow.rs::logout_needs_the_apps_own_origin` |
 | §6.1.3.6 MUST：token を付けて転送する先を許可リストで絞る | N/A: API へのプロキシをしない（docs/design.md「入れないもの」） | |
 | §6.1.2.2：セッションの寿命を refresh token に合わせる | N/A: refresh token を使わない | |
 | §8.1 NOT RECOMMENDED：JS から読める Cookie に token を置く | HttpOnly | `tests/bff.rs::happy_path` |
@@ -172,7 +171,7 @@ rp-bff が従う仕様の要件を 1 つずつ挙げ、どう満たしている�
 | §8.3 SHOULD：Cookie の中身を暗号化して署名し、Secure を付ける | store：値は乱数の ID。cookie：AES-256-GCM | `tests/bff.rs::cookie_mode_tampered_session_cookie_is_rejected`、`tests/bff.rs::happy_path` |
 | §8.4 SHOULD：session fixation を防ぐ | ログインのたびに新しい ID を作る | `tests/security.rs::store_mode_every_login_mints_a_new_session_id_and_ends_the_old_one`、`tests/bff.rs::a_session_cookie_under_an_encoded_name_is_not_a_session` |
 | §8.5、§8.6 SHOULD NOT：互いを信頼しないサービスを兄弟のドメインや同じホストに置かない | N/A: 配置の要件 | |
-| §8.8.1：SameSite だけを CSRF 対策にしない | **未達**。browser-based-apps §6.1.3.3 の行と同じ | `tests/security.rs::logout_from_another_origin_does_not_end_the_session` |
+| §8.8.1：SameSite だけを CSRF 対策にしない | browser-based-apps §6.1.3.3 の行と同じ。logout は `Sec-Fetch-Site` か `Origin` も確かめる | `tests/security.rs::logout_from_another_origin_does_not_end_the_session`、`src/flow.rs::logout_needs_the_apps_own_origin` |
 
 ## OWASP ASVS 4.0.3
 
@@ -196,10 +195,10 @@ rp-bff が従う仕様の要件を 1 つずつ挙げ、どう満たしている�
 | V8.2.2 L1：ブラウザの保存領域に機微なデータを置かない | store：乱数の ID だけ。cookie：暗号化 | `tests/bff.rs::cookie_mode_session_cookie_does_not_hold_the_session_in_clear`、`tests/bff.rs::happy_path` |
 | V8.2.3 L1：セッションの終わりにクライアントの認証済みデータを消す | N/A: フロントエンドの仕事 | |
 | V13.2.1、V14.5.1 L1：操作に合った HTTP メソッドだけを受ける | logout は POST だけ（GET は 405） | `tests/bff.rs::logout_ends_the_session_and_redirects_to_the_op` |
-| V13.2.3 L1：Cookie を使う API は CSRF を防ぐ | **未達**。アプリの route はアプリに任せる。ライブラリの logout は SameSite=Lax だけ | `tests/security.rs::logout_from_another_origin_does_not_end_the_session` |
+| V13.2.3 L1：Cookie を使う API は CSRF を防ぐ | アプリの route はアプリに任せる。ライブラリの logout は、`Sec-Fetch-Site: same-origin` か、`Sec-Fetch-Site` が無ければアプリ自身の `Origin`（`redirect_uri` のオリジン）が付いた POST だけを受け、ほかは Cookie も store も変えずに 403 | `tests/security.rs::logout_from_another_origin_does_not_end_the_session`、`src/flow.rs::logout_needs_the_apps_own_origin` |
 | V14.4.1 L1：Content-Type と charset を付ける | `text/plain; charset=utf-8` と `application/json` | `tests/security.rs::library_responses_carry_a_content_type_and_grant_no_cors` |
 | V14.4.2 L1：API の応答に `Content-Disposition` を付ける | N/A: `/auth/session` はフロントエンドが fetch で読む JSON で、ブラウザに表示させない。判断の分かれる項目 | |
 | V14.4.3、V14.4.4、V14.4.5、V14.4.7 L1：CSP、`X-Content-Type-Options: nosniff`、HSTS、frame-ancestors | N/A: アプリかプロキシの層で全応答に付けるもの。ライブラリは HTML を返さず、正しい Content-Type を付ける | |
 | V14.4.6 L1：Referrer-Policy | 付けない。callback は文書を読み込まない 303 なので、code の入った URL が Referer に出る文書が無い | `tests/security.rs::login_callback_and_logout_responses_are_bare_and_not_cached` |
-| V14.5.2 L1：`Origin` で認証や認可を決めない | `Origin` を読まない。別のオリジンからのリクエストでも、セッションの有無だけで決まる | `tests/security.rs::library_responses_carry_a_content_type_and_grant_no_cors` |
+| V14.5.2 L1：`Origin` で認証や認可を決めない | 認証と認可には `Origin` を使わない。別のオリジンからのリクエストでも、セッションの有無だけで決まる。`Origin` を読むのは logout の CSRF 対策（`Sec-Fetch-Site` を送らないブラウザのため）だけで、通すのはアプリ自身のオリジンのときに限る | `tests/security.rs::library_responses_carry_a_content_type_and_grant_no_cors`、`tests/security.rs::logout_from_another_origin_does_not_end_the_session` |
 | V14.5.3 L1：CORS は許可リストにし、`null` を許さない | CORS のヘッダーを付けない | `tests/security.rs::library_responses_carry_a_content_type_and_grant_no_cors` |

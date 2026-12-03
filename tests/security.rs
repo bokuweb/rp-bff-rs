@@ -129,7 +129,7 @@ async fn login_callback_and_logout_responses_are_bare_and_not_cached(mode) {
     let mut b = Browser::new();
     let (login, callback_url) = rp.begin(&mut b, None).await;
     let callback = b.get(&callback_url).await;
-    let logout = b.post(&rp.url("/auth/logout")).await;
+    let logout = b.submit(&rp.url("/auth/logout")).await;
     for (what, resp) in [("login", &login), ("callback", &callback), ("logout", &logout)] {
         assert_eq!(resp.status, StatusCode::SEE_OTHER, "{what}");
         assert_eq!(resp.headers["cache-control"], "no-store", "{what}");
@@ -150,7 +150,7 @@ async fn every_set_cookie_line_keeps_the_host_prefix_rules_and_names_each_cookie
     let callback = b.get(&callback_url).await;
     rp.op.set(|x| x.id_token_padding = 0);
     let relogin = rp.login(&mut b, None).await;
-    let logout = b.post(&rp.url("/auth/logout")).await;
+    let logout = b.submit(&rp.url("/auth/logout")).await;
 
     for (what, resp) in [
         ("login", &login),
@@ -190,7 +190,7 @@ async fn tokens_and_session_ids_never_appear_in_a_url(mode) {
         .collect();
     assert!(!session_values.is_empty());
     let me = b.get(&rp.url("/auth/session")).await;
-    let logout = b.post(&rp.url("/auth/logout")).await;
+    let logout = b.submit(&rp.url("/auth/logout")).await;
 
     let urls = [login.location(), callback_url, callback.location(), logout.location()];
     for url in &urls {
@@ -211,7 +211,7 @@ async fn the_logout_target_cannot_be_steered_by_the_request(mode) {
         .append_pair("post_logout_redirect_uri", evil)
         .append_pair("return_to", evil)
         .finish();
-    let out = b.post(&rp.url(&format!("/auth/logout?{steer}"))).await;
+    let out = b.submit(&rp.url(&format!("/auth/logout?{steer}"))).await;
     assert_eq!(out.status, StatusCode::SEE_OTHER);
     let location = out.location();
     assert!(location.starts_with(&format!("{}/logout?", rp.op.issuer)), "{location}");
@@ -475,7 +475,7 @@ async fn logout_without_an_end_session_endpoint_goes_to_the_post_logout_uri() {
     let rp = Rp::start_on(op, Opts::default()).await;
     let mut b = Browser::new();
     rp.login(&mut b, None).await;
-    let out = b.post(&rp.url("/auth/logout")).await;
+    let out = b.submit(&rp.url("/auth/logout")).await;
     assert_eq!(out.status, StatusCode::SEE_OTHER);
     assert_eq!(out.location(), rp.url("/"));
     assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
@@ -706,25 +706,48 @@ async fn store_mode_default_lifetimes_are_10_minutes_and_8_hours() {
 }
 
 #[tokio::test]
-#[ignore = "finding: a same-site page (a sibling subdomain) can POST /auth/logout with the session cookie and end the session; the library's own POST route has no CSRF check beyond SameSite=Lax (browser-based-apps 6.1.3.3, ASVS 4.0.3 V13.2.3)"]
 async fn logout_from_another_origin_does_not_end_the_session() {
     for mode in [Mode::Store, Mode::Cookie] {
         let rp = Rp::start(Opts::mode(mode)).await;
         let mut b = Browser::new();
         rp.login(&mut b, None).await;
-        b.post_with(
-            &rp.url("/auth/logout"),
-            &[
-                ("origin", "https://evil.app.example"),
+        let sibling = "https://evil.app.example";
+        for headers in [
+            // A sibling subdomain: same site, so the Lax cookie comes along.
+            vec![("origin", sibling), ("sec-fetch-site", "same-site")],
+            vec![
+                ("origin", rp.base.as_str()),
                 ("sec-fetch-site", "same-site"),
             ],
-        )
-        .await;
-        assert_eq!(
-            session_status(&rp, &mut b).await,
-            StatusCode::OK,
-            "{mode:?}"
-        );
+            vec![
+                ("origin", rp.base.as_str()),
+                ("sec-fetch-site", "cross-site"),
+            ],
+            // A browser that sends no Sec-Fetch-Site still sends Origin.
+            vec![("origin", sibling)],
+            vec![("origin", "null")],
+            vec![],
+        ] {
+            let out = b.post_with(&rp.url("/auth/logout"), &headers).await;
+            assert_eq!(out.status, StatusCode::FORBIDDEN, "{mode:?} {headers:?}");
+            assert_eq!(
+                out.set_cookies(),
+                Vec::<String>::new(),
+                "{mode:?} {headers:?}"
+            );
+            assert_eq!(out.headers["cache-control"], "no-store");
+            assert_eq!(
+                session_status(&rp, &mut b).await,
+                StatusCode::OK,
+                "{mode:?} {headers:?}"
+            );
+        }
+        // Only Origin, when it is the app's own.
+        let out = b
+            .post_with(&rp.url("/auth/logout"), &[("origin", &rp.base)])
+            .await;
+        assert_eq!(out.status, StatusCode::SEE_OTHER, "{mode:?}");
+        assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
     }
 }
 
@@ -749,7 +772,8 @@ async fn a_cookie_that_is_not_ascii_hides_no_other_cookie(mode) {
         let done = raw_request(reqwest::Method::GET, &callback, &with(&other), &[]).await;
         assert_eq!(done.status, StatusCode::SEE_OTHER, "{mode:?} callback: {}", done.body);
 
-        let out = raw_request(reqwest::Method::POST, &rp.url("/auth/logout"), &with(&b), &[]).await;
+        let same_origin = [("origin", rp.base.as_str()), ("sec-fetch-site", "same-origin")];
+        let out = raw_request(reqwest::Method::POST, &rp.url("/auth/logout"), &with(&b), &same_origin).await;
         assert_eq!(out.status, StatusCode::SEE_OTHER, "{mode:?} logout");
         let session = out.set_cookie(mode.session_cookie());
         assert!(
@@ -891,7 +915,7 @@ async fn store_mode_a_failing_store_gets_a_500_that_is_not_cached() {
     rp.login(&mut b, None).await;
     fail(true);
     let session = b.get(&rp.url("/auth/session")).await;
-    let logout = b.post(&rp.url("/auth/logout")).await;
+    let logout = b.submit(&rp.url("/auth/logout")).await;
 
     for (what, resp) in [
         ("login", &login),

@@ -87,8 +87,15 @@ res = await go(callback);
 check(res.status === 400, `replayed callback -> ${res.status}`);
 jar.clear(); for (const [k, v] of saved) jar.set(k, v);
 
+// A logout form on a sibling subdomain: same site, so the browser sends the
+// Lax session cookie along. It must not end the session.
+res = await go(`${RP}/auth/logout`, { method: 'POST', headers: { ...form, origin: 'http://evil.localhost:3000', 'sec-fetch-site': 'same-site' } });
+check(res.status === 403 && res.headers.getSetCookie().length === 0, `same-site, cross-origin logout -> ${res.status}`);
+res = await go(`${RP}/api/me`);
+check(res.status === 200, `the session survives it -> ${res.status}`);
+
 const stolen = sessionCookies();
-res = await go(`${RP}/auth/logout`, { method: 'POST' });
+res = await go(`${RP}/auth/logout`, { method: 'POST', headers: { ...form, origin: RP, 'sec-fetch-site': 'same-origin' } });
 const end = new URL(loc(res, RP));
 check(res.status === 303 && end.pathname === '/session/end' && end.searchParams.get('id_token_hint'),
   'logout -> end_session_endpoint with id_token_hint');

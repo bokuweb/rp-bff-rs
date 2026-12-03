@@ -113,6 +113,21 @@ pub fn check_response<'a>(
     query.code.as_deref().ok_or(Rejection::NoCode)
 }
 
+/// `POST /auth/logout` goes ahead only for a request from the app's own
+/// origin: `Sec-Fetch-Site: same-origin`, or, from a browser that does not
+/// send it, an `Origin` that is the app's. SameSite=Lax alone lets a sibling
+/// subdomain's form log the user out.
+pub fn logout_allowed(
+    sec_fetch_site: Option<&[u8]>,
+    origin: Option<&[u8]>,
+    app_origin: &str,
+) -> bool {
+    match sec_fetch_site {
+        Some(site) => site == b"same-origin",
+        None => origin == Some(app_origin.as_bytes()),
+    }
+}
+
 /// A stored session counts only while its own `expires_at` is ahead of `now`.
 pub fn live_session(session: Option<Session>, now: UnixMillis) -> Option<Session> {
     session.filter(|s| !s.expires_at.has_passed(now))
@@ -156,6 +171,30 @@ mod tests {
             find(vec![("a", Some("s"))], Some("s1")),
             Err(Rejection::StateMismatch)
         );
+    }
+
+    #[test]
+    fn logout_needs_the_apps_own_origin() {
+        let app = "https://app.example";
+        let allowed = |site: Option<&str>, origin: Option<&str>| {
+            logout_allowed(site.map(str::as_bytes), origin.map(str::as_bytes), app)
+        };
+        assert!(allowed(Some("same-origin"), None));
+        assert!(allowed(Some("same-origin"), Some("https://other.example")));
+        assert!(allowed(None, Some(app)));
+        for site in ["same-site", "cross-site", "none", "Same-Origin", ""] {
+            assert!(!allowed(Some(site), Some(app)), "{site}");
+        }
+        for origin in [
+            None,
+            Some("null"),
+            Some("https://evil.app.example"),
+            Some("https://app.example:443"),
+            Some("http://app.example"),
+            Some("https://app.example/"),
+        ] {
+            assert!(!allowed(None, origin), "{origin:?}");
+        }
     }
 
     #[test]

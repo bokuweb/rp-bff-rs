@@ -93,6 +93,9 @@ struct Inner {
     /// record with another one is treated as absent (cookie mode binds the
     /// same through the AAD).
     deployment: Deployment,
+    /// The app's origin, from `redirect_uri`, as a browser serializes it in
+    /// `Origin`.
+    origin: String,
 }
 
 /// Why reading or writing a session failed. Never the browser's fault.
@@ -146,12 +149,14 @@ impl Bff {
             issuer: config.issuer.clone(),
             client_id: config.client_id.clone(),
         };
+        let origin = config.redirect_uri.origin().ascii_serialization();
         Ok(Self {
             inner: Arc::new(Inner {
                 config,
                 provider,
                 storage: storage.into(),
                 deployment,
+                origin,
             }),
         })
     }
@@ -167,6 +172,7 @@ impl Bff {
             provider,
             storage,
             deployment,
+            ..
         } = &*self.inner;
         let state = LoginState::generate();
         let auth = provider.authorize(&state);
@@ -223,6 +229,7 @@ impl Bff {
             provider,
             storage,
             deployment,
+            ..
         } = &*self.inner;
 
         let now = UnixMillis::now();
@@ -319,6 +326,10 @@ impl Bff {
         })
     }
 
+    pub(crate) fn origin(&self) -> &str {
+        &self.inner.origin
+    }
+
     pub(crate) fn login_ttl(&self) -> std::time::Duration {
         self.inner.config.login_ttl
     }
@@ -382,6 +393,7 @@ impl Bff {
             provider,
             storage,
             deployment,
+            ..
         } = &*self.inner;
         let id_token_hint = match storage {
             Storage::Store(store) => {

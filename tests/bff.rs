@@ -277,7 +277,7 @@ async fn logout_ends_the_session_and_redirects_to_the_op(mode) {
     );
     assert_eq!(session_status(&rp, &mut b).await, StatusCode::OK);
 
-    let out = b.post(&rp.url("/auth/logout")).await;
+    let out = b.submit(&rp.url("/auth/logout")).await;
     assert_eq!(out.status, StatusCode::SEE_OTHER);
     assert!(
         out.set_cookie(mode.session_cookie())
@@ -476,11 +476,11 @@ async fn an_unreadable_login_cookie_leaves_its_slot_free(mode) {
 }
 
 async fn a_logout_without_a_session_cookie_touches_no_cookie(mode) {
-    // A cross-site form POST carries no SameSite=Lax cookie. Its response
-    // must not clear the session the browser holds (a forced logout).
+    // A logout that carries no session cookie (the browser dropped it, or
+    // never had one) must not clear one either.
     let rp = Rp::start(Opts::mode(mode)).await;
     let mut b = Browser::new();
-    let out = b.post(&rp.url("/auth/logout")).await;
+    let out = b.submit(&rp.url("/auth/logout")).await;
     assert_eq!(out.status, StatusCode::SEE_OTHER);
     assert_eq!(
         out.set_cookies(),
@@ -557,7 +557,7 @@ async fn store_mode_a_session_is_not_accepted_by_another_client_sharing_the_stor
     assert_eq!(b.op.token_requests().len(), 1);
 
     // Nor does the other client delete it.
-    browser.post(&b.url("/auth/logout")).await;
+    browser.submit(&b.url("/auth/logout")).await;
     assert_eq!(session_status(&a, &mut browser).await, StatusCode::OK);
 }
 
@@ -826,7 +826,7 @@ async fn cookie_mode_logout_clears_every_chunk_and_sends_the_id_token_hint() {
     let chunks = session_chunks(&b, &rp);
     assert!(chunks.len() >= 2, "expected several chunks");
 
-    let out = b.post(&rp.url("/auth/logout")).await;
+    let out = b.submit(&rp.url("/auth/logout")).await;
     assert_eq!(out.status, StatusCode::SEE_OTHER);
     for (name, _) in &chunks {
         assert!(
@@ -894,7 +894,7 @@ async fn cookie_mode_concurrent_callbacks_do_not_leave_a_mixed_chunk_set() {
     let session = b.get(&rp.url("/auth/session")).await;
     assert_eq!(session.status, StatusCode::OK);
     assert_eq!(session.json()["sub"], SUB);
-    let out = b.post(&rp.url("/auth/logout")).await;
+    let out = b.submit(&rp.url("/auth/logout")).await;
     assert!(
         query(&out.location()).contains_key("id_token_hint"),
         "{}",

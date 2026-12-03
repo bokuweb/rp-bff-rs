@@ -5,7 +5,7 @@ use std::fmt;
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 
-use crate::session::{LoginState, PendingLogin, Session, UnixMillis};
+use crate::session::{PendingLogin, Session, UnixMillis};
 
 /// The query string of the authorization response.
 #[derive(Debug, Default, Deserialize)]
@@ -39,10 +39,10 @@ impl fmt::Display for Rejection {
         match self {
             Self::NoLoginCookie => f.write_str("no login cookie"),
             Self::UnreadableLoginCookie => f.write_str(
-                "the login cookie does not read (tampered, copied, or sealed with a retired key)",
+                "no login cookie reads (tampered, copied, or sealed with a retired key)",
             ),
             Self::NoState => f.write_str("no state in the response"),
-            Self::StateMismatch => f.write_str("state does not match the login cookie"),
+            Self::StateMismatch => f.write_str("state matches no login cookie"),
             Self::UnknownLogin => {
                 f.write_str("no pending login for this state (reused or never started)")
             }
@@ -57,25 +57,30 @@ impl fmt::Display for Rejection {
     }
 }
 
-/// The browser that finishes the login must be the one that started
-/// it. Compared in constant time.
-pub fn match_state(cookie: Option<&str>, query: Option<&str>) -> Result<LoginState, Rejection> {
-    let cookie = cookie.ok_or(Rejection::NoLoginCookie)?;
+/// The browser that finishes the login must be the one that started it:
+/// of the login cookies it sent, as (slot, what the cookie read to, `None` if
+/// it did not open or parse), the one whose state is the query's. States are
+/// compared in constant time.
+pub fn find_login<'a, T>(
+    cookies: impl IntoIterator<Item = (&'a str, Option<T>)>,
+    state_of: impl Fn(&T) -> &str,
+    query: Option<&str>,
+) -> Result<(&'a str, T), Rejection> {
     let query = query.ok_or(Rejection::NoState)?;
-    if !bool::from(cookie.as_bytes().ct_eq(query.as_bytes())) {
-        return Err(Rejection::StateMismatch);
+    let (mut sent, mut read) = (false, false);
+    for (slot, cookie) in cookies {
+        sent = true;
+        let Some(cookie) = cookie else { continue };
+        read = true;
+        if bool::from(state_of(&cookie).as_bytes().ct_eq(query.as_bytes())) {
+            return Ok((slot, cookie));
+        }
     }
-    LoginState::parse(query).ok_or(Rejection::StateMismatch)
-}
-
-/// The login cookie must be there and must have read: opened (cookie mode)
-/// or parsed (store mode).
-pub fn read_login_cookie<T>(cookie: Option<&str>, read: Option<T>) -> Result<T, Rejection> {
-    match (cookie, read) {
-        (None, _) => Err(Rejection::NoLoginCookie),
-        (Some(_), None) => Err(Rejection::UnreadableLoginCookie),
-        (Some(_), Some(read)) => Ok(read),
-    }
+    Err(match (sent, read) {
+        (false, _) => Rejection::NoLoginCookie,
+        (true, false) => Rejection::UnreadableLoginCookie,
+        (true, true) => Rejection::StateMismatch,
+    })
 }
 
 /// What `take_login` returned must exist and still be within its TTL.
@@ -132,20 +137,23 @@ mod tests {
     }
 
     #[test]
-    fn state_must_match_the_cookie() {
-        let s = LoginState::generate();
-        let other = LoginState::generate();
+    fn the_login_is_the_cookie_whose_state_is_the_querys() {
+        let cookies = || [("a", Some("s1")), ("b", None), ("c", Some("s2"))];
+        let find = |cookies, query| find_login(cookies, |s: &&str| s, query);
+        assert_eq!(find(cookies().to_vec(), Some("s2")), Ok(("c", "s2")));
         assert_eq!(
-            match_state(Some(s.as_str()), Some(s.as_str())),
-            Ok(s.clone())
+            find(cookies().to_vec(), Some("s3")),
+            Err(Rejection::StateMismatch)
         );
+        assert_eq!(find(cookies().to_vec(), None), Err(Rejection::NoState));
+        assert_eq!(find(vec![], Some("s1")), Err(Rejection::NoLoginCookie));
         assert_eq!(
-            match_state(None, Some(s.as_str())),
-            Err(Rejection::NoLoginCookie)
+            find(vec![("b", None)], Some("s1")),
+            Err(Rejection::UnreadableLoginCookie)
         );
-        assert_eq!(match_state(Some(s.as_str()), None), Err(Rejection::NoState));
+        // A prefix of the state is not the state.
         assert_eq!(
-            match_state(Some(s.as_str()), Some(other.as_str())),
+            find(vec![("a", Some("s"))], Some("s1")),
             Err(Rejection::StateMismatch)
         );
     }

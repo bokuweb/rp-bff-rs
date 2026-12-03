@@ -899,10 +899,6 @@ pub fn login_cookie(login: &Resp) -> (String, String) {
         .unwrap_or_else(|| panic!("no login cookie in {:?}", login.set_cookies()))
 }
 
-pub fn login_cookie_name(state: &str) -> String {
-    format!("{LOGIN_COOKIE_PREFIX}{}", &state[..8])
-}
-
 pub fn assert_cookie_attrs(line: &str) {
     for attr in ["Path=/", "Secure", "HttpOnly", "SameSite=Lax"] {
         assert!(line.split("; ").any(|a| a == attr), "{line} lacks {attr}");

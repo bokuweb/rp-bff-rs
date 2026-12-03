@@ -16,7 +16,7 @@ use tracing::{error, warn};
 use crate::{
     Bff, CallbackError,
     config::{LOGIN_PATH, LOGOUT_PATH, SESSION_PATH},
-    cookie::{CookieChange, Presented, login_cookie_name},
+    cookie::{CookieChange, Presented},
     flow::CallbackQuery,
     session::{ReturnTo, Session, UnixMillis},
 };
@@ -143,8 +143,7 @@ fn cookie(name: impl Into<String>, value: impl Into<String>) -> Cookie<'static> 
         .build()
 }
 
-fn login_cookie(state: &str, value: String, ttl: Duration) -> Cookie<'static> {
-    let name = login_cookie_name(state).expect("a generated state is token-shaped");
+fn login_cookie(name: &str, value: String, ttl: Duration) -> Cookie<'static> {
     let mut cookie = cookie(name, value);
     cookie.set_max_age(time::Duration::seconds(
         i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX),
@@ -176,16 +175,9 @@ async fn login(
         .map_or_else(ReturnTo::root, |r| ReturnTo::parse(&r));
     match bff.start_login(&presented(&headers), return_to).await {
         Ok((url, started)) => {
-            let cookie = login_cookie(
-                started.state.as_str(),
-                started.cookie_value,
-                bff.login_ttl(),
-            );
-            // The removals first: should one share the new cookie's name, the
-            // new cookie is the line the browser applies last.
+            let cookie = login_cookie(started.cookie_name, started.cookie_value, bff.login_ttl());
             no_store(
                 (
-                    set_cookies(started.stale),
                     AppendHeaders([(header::SET_COOKIE, cookie.to_string())]),
                     Redirect::to(url.as_str()),
                 )

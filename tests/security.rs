@@ -142,9 +142,9 @@ async fn login_callback_and_logout_responses_are_bare_and_not_cached(mode) {
 async fn every_set_cookie_line_keeps_the_host_prefix_rules_and_names_each_cookie_once(mode) {
     let rp = Rp::start(Opts::mode(mode)).await;
     let mut b = Browser::new();
-    // A junk login cookie and a big then small session make the responses
-    // carry removals too.
-    b.set_cookie(&rp.base, &format!("{LOGIN_COOKIE_PREFIX}junkjunk"), "junk");
+    // A junk login cookie in a slot, and a big then small session, make the
+    // responses replace and remove cookies too.
+    b.set_cookie(&rp.base, "__Host-bff-login-0", "junk");
     rp.op.set(|x| x.id_token_padding = 6000);
     let (login, callback_url) = rp.begin(&mut b, None).await;
     let callback = b.get(&callback_url).await;
@@ -917,5 +917,31 @@ async fn an_intercepted_callback_url_is_not_redeemed_by_another_browser(mode) {
     let done = victim.get(&callback).await;
     assert_eq!(done.status, StatusCode::SEE_OTHER, "{mode:?}: {}", done.body);
     assert_eq!(done.location(), "/victim");
+}
+}
+
+both_modes! {
+async fn concurrent_logins_leave_at_most_three_login_cookies(mode) {
+    // A page can start many logins at once: each request leaves before any
+    // response comes back, so every one sees the same cookies.
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    let url = rp.login_url(Some(&format!("/{}", "\"".repeat(511))));
+    let mut runs = tokio::task::JoinSet::new();
+    for _ in 0..100 {
+        let (mut sent, url) = (b.clone(), url.clone());
+        runs.spawn(async move { sent.get(&url).await });
+    }
+    while let Some(login) = runs.join_next().await {
+        b.apply(&rp.base, &login.unwrap());
+    }
+    let cookies = b.cookies(&rp.base);
+    let logins = cookies
+        .iter()
+        .filter(|(name, _)| name.starts_with(LOGIN_COOKIE_PREFIX))
+        .count();
+    assert!(logins <= 3, "{mode:?}: {logins} login cookies");
+    let header: usize = cookies.iter().map(|(n, v)| n.len() + v.len() + 2).sum();
+    assert!(header <= 3 * 4096, "{mode:?}: a {header} byte Cookie header");
 }
 }

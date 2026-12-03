@@ -26,17 +26,20 @@ async fn happy_path(mode) {
     assert_eq!(q["code_challenge_method"], "S256");
     assert!(!q["code_challenge"].is_empty());
 
-    let login_cookie_name = login_cookie_name(&q["state"]);
+    let (login_cookie_name, _) = login_cookie(&login);
+    assert_eq!(login_cookie_name, "__Host-bff-login-0", "the first free slot");
     let login_cookie = login.set_cookie(&login_cookie_name).expect("login cookie");
     match mode {
         Mode::Store => {
-            // `<state>.<secret>`, and the secret is in no URL.
+            // `<state>.<secret>.<expires_at>`, and the secret is in no URL.
             let value = login_cookie.split(';').next().unwrap();
-            let secret = value
+            let rest = value
                 .strip_prefix(&format!("{login_cookie_name}={}.", q["state"]))
                 .unwrap_or_else(|| panic!("{login_cookie}"));
+            let (secret, expires_at) = rest.split_once('.').unwrap();
             assert_eq!(secret.len(), 43, "{login_cookie}");
             assert!(!authorize_url.contains(secret), "{authorize_url}");
+            assert!(expires_at.parse::<u64>().is_ok(), "{login_cookie}");
         }
         Mode::Cookie => assert!(
             login_cookie.starts_with(&format!("{login_cookie_name}="))
@@ -132,18 +135,17 @@ async fn state_in_query_must_match_login_cookie(mode) {
     // state) to the victim, whose browser holds a different login cookie.
     let rp = Rp::start(Opts::mode(mode)).await;
     let mut victim = Browser::new();
-    let (victim_login, _) = rp.begin(&mut victim, None).await;
+    rp.begin(&mut victim, None).await;
     let mut attacker = Browser::new();
     let (attacker_login, attacker_callback) = rp.begin(&mut attacker, None).await;
 
     let resp = victim.get(&attacker_callback).await;
     assert_generic_400(&resp);
 
-    // A cookie under the attacker's login's name but holding another value
-    // is refused too.
-    let victim_state = query(&victim_login.location())["state"].clone();
+    // Nor does a cookie in another slot that holds only the attacker's
+    // state.
     let attacker_state = query(&attacker_login.location())["state"].clone();
-    victim.set_cookie(&rp.base, &login_cookie_name(&attacker_state), &victim_state);
+    victim.set_cookie(&rp.base, "__Host-bff-login-1", &attacker_state);
     assert_generic_400(&victim.get(&attacker_callback).await);
     assert_eq!(
         session_status(&rp, &mut victim).await,
@@ -178,8 +180,9 @@ async fn finishing_one_login_clears_only_its_own_cookie(mode) {
     let mut b = Browser::new();
     let (first_login, first) = rp.begin(&mut b, None).await;
     let (second_login, _) = rp.begin(&mut b, None).await;
-    let first_name = login_cookie_name(&query(&first_login.location())["state"]);
-    let second_name = login_cookie_name(&query(&second_login.location())["state"]);
+    let (first_name, _) = login_cookie(&first_login);
+    let (second_name, _) = login_cookie(&second_login);
+    assert_ne!(first_name, second_name);
 
     let resp = b.get(&first).await;
     assert!(resp.set_cookie(&first_name).unwrap().contains("Max-Age=0"));
@@ -401,8 +404,7 @@ async fn a_login_cookie_under_an_encoded_name_does_not_finish_a_login(mode) {
         // Login CSRF: the attacker's login, finished in the victim's browser.
         let mut attacker = Browser::new();
         let (login, callback) = rp.begin(&mut attacker, Some("/dashboard")).await;
-        let name = login_cookie_name(&query(&login.location())["state"]);
-        let value = attacker.cookie(&rp.base, &name).unwrap();
+        let (name, value) = login_cookie(&login);
         let mut victim = Browser::new();
         victim.set_cookie(&rp.base, &encoded_twins(&name)[twin], &value);
         assert_generic_400(&victim.get(&callback).await);
@@ -463,18 +465,14 @@ async fn repeated_logins_keep_only_the_newest_three_login_cookies(mode) {
     assert_generic_400(&b.get(&callbacks[6]).await);
 }
 
-async fn starting_a_login_removes_unreadable_login_cookies(mode) {
+async fn an_unreadable_login_cookie_leaves_its_slot_free(mode) {
     let rp = Rp::start(Opts::mode(mode)).await;
     let mut b = Browser::new();
-    let junk = format!("{LOGIN_COOKIE_PREFIX}junkjunk");
-    b.set_cookie(&rp.base, &junk, "junk");
-    let login = b.get(&rp.login_url(None)).await;
-    assert_eq!(login.status, StatusCode::SEE_OTHER);
-    assert!(
-        login.set_cookie(&junk).is_some_and(|c| c.contains("Max-Age=0")),
-        "{:?}",
-        login.set_cookies()
-    );
+    rp.begin(&mut b, None).await;
+    b.set_cookie(&rp.base, "__Host-bff-login-1", "junk");
+    let (login, callback) = rp.begin(&mut b, None).await;
+    assert_eq!(login_cookie(&login).0, "__Host-bff-login-1", "{:?}", login.set_cookies());
+    assert_eq!(b.get(&callback).await.status, StatusCode::SEE_OTHER);
 }
 
 async fn a_logout_without_a_session_cookie_touches_no_cookie(mode) {
@@ -594,8 +592,7 @@ async fn store_mode_a_pending_login_is_not_finished_by_another_client_sharing_th
     let (a, b) = two_clients_sharing_a_store().await;
     let mut browser = Browser::new();
     let (login, callback) = a.begin(&mut browser, Some("/here")).await;
-    let name = login_cookie_name(&query(&login.location())["state"]);
-    let value = browser.cookie(&a.base, &name).unwrap();
+    let (name, value) = login_cookie(&login);
 
     browser.set_cookie(&b.base, &name, &value);
     let at_b = callback.replacen(&a.base, &b.base, 1);
@@ -709,8 +706,7 @@ async fn cookie_mode_login_cookie_pasted_as_the_session_is_rejected() {
 
     // A second login in flight leaves a sealed login cookie in the browser.
     let (login, _) = rp.begin(&mut b, None).await;
-    let name = login_cookie_name(&query(&login.location())["state"]);
-    let login_value = b.cookie(&rp.base, &name).expect("login cookie");
+    let (_, login_value) = login_cookie(&login);
     b.set_cookie(&rp.base, &format!("{CHUNK_PREFIX}0"), &login_value);
     assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
 }
@@ -918,7 +914,7 @@ async fn cookie_mode_the_login_cookie_fits_for_every_return_to_the_login_takes()
     ] {
         let mut b = Browser::new();
         let (login, callback) = rp.begin(&mut b, Some(&return_to)).await;
-        let name = login_cookie_name(&query(&login.location())["state"]);
+        let (name, _) = login_cookie(&login);
         let line = login.set_cookie(&name).unwrap();
         let name_value = line.split(';').next().unwrap();
         assert!(
@@ -971,8 +967,7 @@ async fn cookie_mode_login_cookies_do_not_open_under_another_client_id() {
 
     let mut b = Browser::new();
     let (login, callback) = rp_a.begin(&mut b, None).await;
-    let name = login_cookie_name(&query(&login.location())["state"]);
-    let value = b.cookie(&rp_a.base, &name).expect("login cookie");
+    let (name, value) = login_cookie(&login);
     let mut moved = Browser::new();
     moved.set_cookie(&rp_b.base, &name, &value);
     let to_b = callback.replacen(&rp_a.base, &rp_b.base, 1);

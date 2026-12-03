@@ -8,7 +8,7 @@ axum のアプリを OIDC の RP（Relying Party）にする crate です。BFF�
 - callback では、state と login Cookie の一致、1 回限りの使用、RFC 9207 の `iss`、ID token の署名（RS256）、`iss`、`aud`、`exp`、`nonce` を確かめます
 - OP が鍵を更新したときは、JWKS を 1 回だけ取り直して確かめ直します
 
-fraim-auth を直接の OP として使うために作りましたが、中身は標準の OIDC だけです。設計は [docs/design.md](docs/design.md) にあります。
+fraim-auth を直接の OP として使うために作りましたが、中身は標準の OIDC だけです。設計は [docs/design.md](docs/design.md) に、仕様の要件とそれを示すテストの対応は [docs/security.md](docs/security.md) にあります。
 
 ## 使い方
 

@@ -1,0 +1,700 @@
+//! One test per spec requirement that had none, so each row of
+//! `docs/security.md` cites a test that runs. A test marked
+//! `#[ignore = "finding: …"]` asserts a requirement rp-bff does not meet yet.
+
+#[macro_use]
+mod common;
+
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use axum::http::StatusCode;
+use common::*;
+use rp_bff::{
+    Bff, ClientAuth, Config, Deployment, LoginState, MemoryStore, PendingLogin, ProviderError,
+    ReturnTo, Session, SessionId, SessionStore, StoreError, UnixMillis,
+};
+use serde_json::json;
+use tokio::net::TcpListener;
+use tokio_rustls::rustls::{
+    self,
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+};
+use url::Url;
+
+/// Logs in once with the OP behaving as `f` says, and expects the RP to
+/// refuse the ID token: the code was exchanged, the callback is the generic
+/// 400, and no session exists.
+async fn id_token_is_rejected(rp: &Rp, f: impl FnOnce(&mut Behavior)) {
+    rp.op.set(f);
+    let mut b = Browser::new();
+    let resp = rp.login(&mut b, None).await;
+    assert_generic_400(&resp);
+    assert_eq!(
+        rp.op.token_requests().len(),
+        1,
+        "refused after the code exchange, at the ID token"
+    );
+    assert_eq!(session_status(rp, &mut b).await, StatusCode::UNAUTHORIZED);
+}
+
+/// `callback` with its `code` replaced.
+fn with_code(callback: &str, code: &str) -> String {
+    let mut url = Url::parse(callback).unwrap();
+    let pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(k, v)| {
+            let v = if k == "code" {
+                code.into()
+            } else {
+                v.into_owned()
+            };
+            (k.into_owned(), v)
+        })
+        .collect();
+    url.query_pairs_mut().clear().extend_pairs(pairs);
+    url.into()
+}
+
+fn is_pkce_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"-._~".contains(&b)
+}
+
+both_modes! {
+async fn each_login_uses_a_fresh_state_nonce_and_pkce_verifier(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    let (_, first) = rp.begin(&mut b, None).await;
+    let (_, second) = rp.begin(&mut b, None).await;
+    let auth = rp.op.authorize_requests();
+    assert_eq!(auth.len(), 2);
+    for key in ["state", "nonce", "code_challenge"] {
+        assert_ne!(auth[0][key], auth[1][key], "{key} repeats across logins");
+    }
+    for a in &auth {
+        // 32 random bytes in base64url for the state, 16 for the nonce.
+        assert!(a["state"].len() >= 43, "state {:?}", a["state"]);
+        assert!(a["nonce"].len() >= 22, "nonce {:?}", a["nonce"]);
+        assert_eq!(a["code_challenge_method"], "S256");
+    }
+
+    assert_eq!(b.get(&first).await.status, StatusCode::SEE_OTHER);
+    assert_eq!(b.get(&second).await.status, StatusCode::SEE_OTHER);
+    let tokens = rp.op.token_requests();
+    assert_eq!(tokens.len(), 2);
+    for t in &tokens {
+        let v = &t.form["code_verifier"];
+        assert!((43..=128).contains(&v.len()), "verifier length {}", v.len());
+        assert!(v.bytes().all(is_pkce_unreserved), "verifier {v:?}");
+        assert!(t.pkce_verified, "S256(verifier) is the challenge sent");
+    }
+    assert_ne!(tokens[0].form["code_verifier"], tokens[1].form["code_verifier"]);
+}
+
+async fn the_token_request_repeats_the_redirect_uri(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    assert_eq!(rp.login(&mut b, None).await.status, StatusCode::SEE_OTHER);
+    let sent = &rp.op.authorize_requests()[0]["redirect_uri"];
+    let form = &rp.op.token_requests()[0].form;
+    assert_eq!(sent, &rp.url("/auth/callback"));
+    assert_eq!(&form["redirect_uri"], sent);
+    assert_eq!(form["grant_type"], "authorization_code");
+}
+
+async fn an_injected_code_fails_the_pkce_check(mode) {
+    // The attacker's own code, pasted into the victim's callback with the
+    // victim's state: the state check passes, PKCE must not.
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut attacker = Browser::new();
+    let (_, attacker_callback) = rp.begin(&mut attacker, None).await;
+    let mut victim = Browser::new();
+    let (_, victim_callback) = rp.begin(&mut victim, None).await;
+
+    let stolen = query(&attacker_callback)["code"].clone();
+    let resp = victim.get(&with_code(&victim_callback, &stolen)).await;
+    assert_generic_400(&resp);
+    let tokens = rp.op.token_requests();
+    assert_eq!(tokens.len(), 1);
+    assert!(!tokens[0].pkce_verified, "the victim's verifier was sent");
+    assert_eq!(session_status(&rp, &mut victim).await, StatusCode::UNAUTHORIZED);
+}
+
+async fn login_callback_and_logout_responses_are_bare_and_not_cached(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    let (login, callback_url) = rp.begin(&mut b, None).await;
+    let callback = b.get(&callback_url).await;
+    let logout = b.post(&rp.url("/auth/logout")).await;
+    for (what, resp) in [("login", &login), ("callback", &callback), ("logout", &logout)] {
+        assert_eq!(resp.status, StatusCode::SEE_OTHER, "{what}");
+        assert_eq!(resp.headers["cache-control"], "no-store", "{what}");
+        // A redirect loads no document, so nothing third-party sees the
+        // callback URL and its code.
+        assert!(resp.body.is_empty(), "{what} body: {}", resp.body);
+    }
+}
+
+async fn every_set_cookie_line_keeps_the_host_prefix_rules_and_names_each_cookie_once(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    // A junk login cookie and a big then small session make the responses
+    // carry removals too.
+    b.set_cookie(&rp.base, &format!("{LOGIN_COOKIE_PREFIX}junkjunk"), "junk");
+    rp.op.set(|x| x.id_token_padding = 6000);
+    let (login, callback_url) = rp.begin(&mut b, None).await;
+    let callback = b.get(&callback_url).await;
+    rp.op.set(|x| x.id_token_padding = 0);
+    let relogin = rp.login(&mut b, None).await;
+    let logout = b.post(&rp.url("/auth/logout")).await;
+
+    for (what, resp) in [
+        ("login", &login),
+        ("callback", &callback),
+        ("second callback", &relogin),
+        ("logout", &logout),
+    ] {
+        let lines = resp.set_cookies();
+        assert!(!lines.is_empty(), "{what} set no cookie");
+        let mut names = HashSet::new();
+        for line in &lines {
+            // A removal breaking the `__Host-` rules would be dropped by the
+            // browser, and the cookie would stay.
+            assert!(line.starts_with("__Host-"), "{what}: {line}");
+            assert_cookie_attrs(line);
+            let name = line.split('=').next().unwrap();
+            assert!(names.insert(name.to_owned()), "{what} sets {name} twice: {lines:?}");
+        }
+    }
+    assert!(
+        logout.set_cookies().iter().all(|l| l.contains("Max-Age=0")),
+        "{:?}",
+        logout.set_cookies()
+    );
+}
+
+async fn tokens_and_session_ids_never_appear_in_a_url(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    let (login, callback_url) = rp.begin(&mut b, Some("/after")).await;
+    let callback = b.get(&callback_url).await;
+    let session_values: Vec<String> = b
+        .cookies(&rp.base)
+        .into_iter()
+        .filter(|(n, _)| n.starts_with(SESSION_COOKIE_PREFIX))
+        .map(|(_, v)| v)
+        .collect();
+    assert!(!session_values.is_empty());
+    let me = b.get(&rp.url("/auth/session")).await;
+    let logout = b.post(&rp.url("/auth/logout")).await;
+
+    let urls = [login.location(), callback_url, callback.location(), logout.location()];
+    for url in &urls {
+        assert!(!url.contains("access-token-1"), "{url}");
+        for value in &session_values {
+            assert!(!url.contains(value.as_str()), "a session cookie value is in {url}");
+        }
+    }
+    assert!(!me.body.contains("access-token-1"));
+}
+
+async fn the_logout_target_cannot_be_steered_by_the_request(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    rp.login(&mut b, None).await;
+    let evil = "https://evil.example/";
+    let steer = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("post_logout_redirect_uri", evil)
+        .append_pair("return_to", evil)
+        .finish();
+    let out = b.post(&rp.url(&format!("/auth/logout?{steer}"))).await;
+    assert_eq!(out.status, StatusCode::SEE_OTHER);
+    let location = out.location();
+    assert!(location.starts_with(&format!("{}/logout?", rp.op.issuer)), "{location}");
+    assert!(!location.contains("evil.example"), "{location}");
+    assert_eq!(query(&location)["post_logout_redirect_uri"], rp.url("/"));
+}
+
+async fn a_token_endpoint_error_is_rejected(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    rp.op.set(|b| b.token_error = Some("invalid_grant".into()));
+    let mut b = Browser::new();
+    assert_generic_400(&rp.login(&mut b, None).await);
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
+}
+
+async fn a_token_response_without_an_id_token_is_rejected(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    rp.op.set(|b| b.omit_id_token = true);
+    let mut b = Browser::new();
+    assert_generic_400(&rp.login(&mut b, None).await);
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
+}
+
+async fn an_iss_from_an_op_that_does_not_advertise_support_must_still_match(mode) {
+    let rp = Rp::start(Opts {
+        advertise_iss: false,
+        ..Opts::mode(mode)
+    })
+    .await;
+    rp.op.set(|b| b.iss_param = IssParam::Wrong);
+    let mut b = Browser::new();
+    assert_generic_400(&rp.login(&mut b, None).await);
+    assert!(rp.op.token_requests().is_empty());
+
+    // The local policy RFC 9207 2.4 leaves open: a matching one is accepted.
+    rp.op.set(|b| b.iss_param = IssParam::Correct);
+    let mut b = Browser::new();
+    assert_eq!(rp.login(&mut b, None).await.status, StatusCode::SEE_OTHER);
+}
+
+async fn library_responses_carry_a_content_type_and_grant_no_cors(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let origin = [("origin", "https://evil.example")];
+    let mut b = Browser::new();
+    let unauthenticated = b.get_with(&rp.url("/auth/session"), &origin).await;
+    let (_, callback_url) = rp.begin(&mut b, None).await;
+    let failed = b.get_with(&format!("{callback_url}&state=x"), &origin).await;
+    rp.login(&mut b, None).await;
+    let session = b.get_with(&rp.url("/auth/session"), &origin).await;
+
+    for (resp, content_type) in [
+        (&unauthenticated, "text/plain; charset=utf-8"),
+        (&failed, "text/plain; charset=utf-8"),
+        (&session, "application/json"),
+    ] {
+        assert_eq!(resp.headers["content-type"], content_type, "{}", resp.status);
+        let cors: Vec<_> = resp
+            .headers
+            .keys()
+            .filter(|k| k.as_str().starts_with("access-control-"))
+            .collect();
+        assert!(cors.is_empty(), "{cors:?}");
+    }
+}
+}
+
+// The ID token (OIDC Core 3.1.3.7, RFC 8725). The checks do not depend on the
+// storage mode, so these run in the default one.
+
+#[tokio::test]
+async fn an_id_token_from_another_issuer_is_rejected() {
+    let rp = Rp::start(Opts::default()).await;
+    id_token_is_rejected(&rp, |b| {
+        b.claims_patch = json!({"iss": "http://evil.example"})
+    })
+    .await;
+    let rp = Rp::start(Opts::default()).await;
+    let trailing = format!("{}/", rp.op.issuer);
+    id_token_is_rejected(&rp, |b| b.claims_patch = json!({ "iss": trailing })).await;
+    let rp = Rp::start(Opts::default()).await;
+    id_token_is_rejected(&rp, |b| b.claims_patch = json!({"iss": null})).await;
+}
+
+#[tokio::test]
+async fn an_id_token_for_another_audience_is_rejected() {
+    let rp = Rp::start(Opts::default()).await;
+    id_token_is_rejected(&rp, |b| b.claims_patch = json!({"aud": "another-client"})).await;
+    let rp = Rp::start(Opts::default()).await;
+    id_token_is_rejected(&rp, |b| b.claims_patch = json!({"aud": null})).await;
+}
+
+#[tokio::test]
+async fn an_id_token_with_an_untrusted_extra_audience_is_rejected() {
+    let rp = Rp::start(Opts::default()).await;
+    id_token_is_rejected(&rp, |b| {
+        b.claims_patch = json!({"aud": [CLIENT_ID, "another-client"]})
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "finding: an ID token whose azp names another client is accepted (OIDC Core 3.1.3.7 step 5)"]
+async fn an_id_token_authorized_for_another_party_is_rejected() {
+    let rp = Rp::start(Opts::default()).await;
+    id_token_is_rejected(&rp, |b| b.claims_patch = json!({"azp": "another-client"})).await;
+}
+
+#[tokio::test]
+async fn an_expired_id_token_is_rejected() {
+    let rp = Rp::start(Opts::default()).await;
+    id_token_is_rejected(&rp, |b| b.claims_patch = json!({"exp": 1_000_000_000})).await;
+    let rp = Rp::start(Opts::default()).await;
+    id_token_is_rejected(&rp, |b| b.claims_patch = json!({"exp": null})).await;
+}
+
+#[tokio::test]
+async fn an_id_token_without_a_nonce_is_rejected() {
+    let rp = Rp::start(Opts::default()).await;
+    id_token_is_rejected(&rp, |b| b.claims_patch = json!({"nonce": null})).await;
+}
+
+#[tokio::test]
+async fn an_unsigned_id_token_is_rejected() {
+    let rp = Rp::start(Opts::default()).await;
+    id_token_is_rejected(&rp, |b| b.signer = Signer::Unsigned).await;
+}
+
+#[tokio::test]
+async fn an_id_token_signed_with_the_client_secret_is_rejected() {
+    let rp = Rp::start(Opts::default()).await;
+    id_token_is_rejected(&rp, |b| b.signer = Signer::ClientSecret).await;
+}
+
+#[tokio::test]
+async fn an_id_token_with_a_bad_signature_is_rejected() {
+    // Claims to be signed by the published key, is signed by another.
+    let rp = Rp::start(Opts::default()).await;
+    id_token_is_rejected(&rp, |b| {
+        b.signing_key = 1;
+        b.header_patch = json!({"kid": "k1"});
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_id_token_signed_by_an_unknown_key_is_rejected_after_one_refetch() {
+    let rp = Rp::start(Opts::default()).await;
+    id_token_is_rejected(&rp, |b| b.signing_key = 1).await;
+    assert_eq!(rp.op.jwks_hits(), 2, "discovery, then one refetch");
+}
+
+#[tokio::test]
+async fn an_id_token_does_not_choose_its_own_key() {
+    // Signed by key 1, which the OP's JWKS does not hold, with headers that
+    // point at it: `jku` (a URL) and `jwk` (the key itself).
+    let rp = Rp::start(Opts::default()).await;
+    let jku = format!("{}/attacker-jwks", rp.op.issuer);
+    let jwk = rp.op.jwk(1);
+    id_token_is_rejected(&rp, |b| {
+        b.signing_key = 1;
+        b.header_patch = json!({ "jku": jku, "jwk": jwk });
+    })
+    .await;
+    assert_eq!(rp.op.attacker_jwks_hits(), 0, "the jku URL was fetched");
+}
+
+#[tokio::test]
+async fn an_id_token_whose_claims_are_not_utf8_is_rejected() {
+    let rp = Rp::start(Opts::default()).await;
+    id_token_is_rejected(&rp, |b| {
+        b.payload_bytes = Some((SUB.as_bytes().to_vec(), b"user-\xff".to_vec()))
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "finding: a token response with a token_type other than Bearer is accepted, and the token is handed to the app (RFC 6749 7.1, 5.1)"]
+async fn a_token_type_other_than_bearer_is_rejected() {
+    let rp = Rp::start(Opts::default()).await;
+    id_token_is_rejected(&rp, |b| b.token_type = "DPoP".into()).await;
+}
+
+// Discovery and configuration.
+
+async fn discover_with(
+    patch: impl FnOnce(&str) -> serde_json::Value,
+) -> Result<Bff, ProviderError> {
+    let op = FakeOp::start(ClientAuth::Basic, true).await;
+    let patch = patch(&op.issuer);
+    op.set(|b| b.discovery_patch = patch);
+    let config = Config::new(
+        &op.issuer,
+        CLIENT_ID,
+        CLIENT_SECRET,
+        "http://127.0.0.1:1/auth/callback",
+    )
+    .unwrap();
+    Bff::discover(config, Arc::new(MemoryStore::new())).await
+}
+
+#[tokio::test]
+async fn discovery_naming_another_issuer_is_refused() {
+    assert!(
+        discover_with(|_| json!({})).await.is_ok(),
+        "the control case"
+    );
+    let result = discover_with(|i| json!({ "issuer": format!("{i}/other") })).await;
+    assert!(result.is_err());
+    let result = discover_with(|i| json!({ "issuer": format!("{i}/") })).await;
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+#[ignore = "finding: discovery that advertises a plain-http token endpoint on a non-loopback host is accepted, so the client secret would go out in clear (OIDC Core 16.17, RFC 9700 2.6)"]
+async fn discovery_with_a_plain_http_endpoint_is_refused() {
+    let result = discover_with(|_| json!({"token_endpoint": "http://op.example/token"})).await;
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn discovery_offering_only_plain_pkce_does_not_downgrade() {
+    let op = FakeOp::start(ClientAuth::Basic, true).await;
+    op.set(|b| b.discovery_patch = json!({"code_challenge_methods_supported": ["plain"]}));
+    let rp = Rp::start_on(op, Opts::default()).await;
+    let mut b = Browser::new();
+    let (login, _) = rp.begin(&mut b, None).await;
+    assert_eq!(query(&login.location())["code_challenge_method"], "S256");
+}
+
+#[tokio::test]
+async fn logout_without_an_end_session_endpoint_goes_to_the_post_logout_uri() {
+    let op = FakeOp::start(ClientAuth::Basic, true).await;
+    op.set(|b| b.discovery_patch = json!({"end_session_endpoint": null}));
+    let rp = Rp::start_on(op, Opts::default()).await;
+    let mut b = Browser::new();
+    rp.login(&mut b, None).await;
+    let out = b.post(&rp.url("/auth/logout")).await;
+    assert_eq!(out.status, StatusCode::SEE_OTHER);
+    assert_eq!(out.location(), rp.url("/"));
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn discovery_over_tls_refuses_an_untrusted_certificate() {
+    let certs = CertificateDer::pem_slice_iter(include_bytes!("fixtures/tls-cert.pem"))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = PrivateKeyDer::from_pem_slice(include_bytes!("fixtures/tls-key.pem")).unwrap();
+    let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handshake = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        acceptor
+            .accept(tcp)
+            .await
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+
+    // Self-signed for `localhost`: right name, untrusted issuer.
+    let config = Config::new(
+        &format!("https://localhost:{port}"),
+        CLIENT_ID,
+        CLIENT_SECRET,
+        "https://app.example/auth/callback",
+    )
+    .unwrap();
+    assert!(
+        Bff::discover(config, Arc::new(MemoryStore::new()))
+            .await
+            .is_err()
+    );
+    let server_side = tokio::time::timeout(Duration::from_secs(5), handshake)
+        .await
+        .expect("the client never connected")
+        .unwrap();
+    let err = server_side
+        .expect_err("the client completed a TLS handshake with an untrusted certificate");
+    assert!(
+        err.contains("alert"),
+        "the client did not refuse the certificate: {err}"
+    );
+}
+
+#[test]
+fn config_requires_https_except_for_loopback() {
+    let new = |issuer: &str, redirect: &str| Config::new(issuer, "c", "s", redirect);
+    let https = "https://app.example/auth/callback";
+    assert!(new("http://op.example", https).is_err());
+    assert!(new("https://op.example", "http://app.example/auth/callback").is_err());
+    assert!(new("https://op.example", "ftp://app.example/auth/callback").is_err());
+    for loopback in [
+        "http://localhost:8080/auth/callback",
+        "http://127.0.0.1/auth/callback",
+        "http://[::1]/auth/callback",
+    ] {
+        assert!(new("https://op.example", loopback).is_ok(), "{loopback}");
+        assert!(
+            new(&loopback.replace("/auth/callback", ""), https).is_ok(),
+            "{loopback}"
+        );
+    }
+    let config = new("https://op.example", https).unwrap();
+    assert!(
+        config
+            .clone()
+            .post_logout_redirect_uri("http://app.example/")
+            .is_err()
+    );
+    assert!(
+        config
+            .post_logout_redirect_uri("https://app.example/")
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_redirect_uri_with_a_query_or_fragment_is_refused() {
+    for redirect in [
+        "https://app.example/auth/callback?x=1",
+        "https://app.example/auth/callback#x",
+    ] {
+        assert!(
+            Config::new("https://op.example", "c", "s", redirect).is_err(),
+            "{redirect}"
+        );
+    }
+}
+
+#[test]
+fn debug_output_of_logins_and_sessions_holds_no_secret() {
+    let deployment = Deployment {
+        issuer: "https://op.example".into(),
+        client_id: CLIENT_ID.into(),
+    };
+    let login = PendingLogin {
+        deployment: deployment.clone(),
+        nonce: "NONCE-SECRET".into(),
+        pkce_verifier: "VERIFIER-SECRET".into(),
+        return_to: ReturnTo::root(),
+        expires_at: UnixMillis(0),
+    };
+    let session = Session {
+        deployment,
+        sub: SUB.into(),
+        claims: json!({"email": "user@example.com"}),
+        id_token: "ID-TOKEN-SECRET".into(),
+        access_token: "ACCESS-TOKEN-SECRET".into(),
+        access_token_expires_at: None,
+        expires_at: UnixMillis(0),
+    };
+    let id = SessionId::generate();
+    let state = LoginState::generate();
+    let shown = format!("{login:?} {session:?} {id:?} {state:?}");
+    for secret in [
+        "NONCE-SECRET",
+        "VERIFIER-SECRET",
+        "ID-TOKEN-SECRET",
+        "ACCESS-TOKEN-SECRET",
+        id.as_str(),
+        state.as_str(),
+    ] {
+        assert!(!shown.contains(secret), "{secret} in {shown}");
+    }
+}
+
+// Sessions (store mode: the id is what the browser holds).
+
+#[tokio::test]
+async fn store_mode_every_login_mints_a_new_session_id_and_ends_the_old_one() {
+    let rp = Rp::start(Opts::default()).await;
+    let sid = |b: &Browser| b.cookie(&rp.base, "__Host-bff-session").unwrap();
+
+    let mut attacker = Browser::new();
+    rp.login(&mut attacker, None).await;
+    let planted = sid(&attacker);
+    assert_eq!(planted.len(), 43, "32 random bytes in base64url");
+    assert!(
+        planted
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    );
+
+    // Fixation: the attacker's id, planted in the victim's browser.
+    let mut victim = Browser::new();
+    victim.set_cookie(&rp.base, "__Host-bff-session", &planted);
+    rp.login(&mut victim, None).await;
+    let first = sid(&victim);
+    assert_ne!(first, planted);
+
+    rp.login(&mut victim, None).await;
+    let second = sid(&victim);
+    assert_ne!(second, first);
+    let mut old = Browser::new();
+    old.set_cookie(&rp.base, "__Host-bff-session", &first);
+    assert_eq!(
+        session_status(&rp, &mut old).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(session_status(&rp, &mut victim).await, StatusCode::OK);
+}
+
+/// A `MemoryStore` that remembers the deadlines it was given.
+#[derive(Default)]
+struct Recording {
+    inner: MemoryStore,
+    logins: Mutex<Vec<UnixMillis>>,
+    sessions: Mutex<Vec<UnixMillis>>,
+}
+
+#[async_trait]
+impl SessionStore for Recording {
+    async fn put_login(&self, state: &LoginState, login: PendingLogin) -> Result<(), StoreError> {
+        self.logins.lock().unwrap().push(login.expires_at);
+        self.inner.put_login(state, login).await
+    }
+    async fn take_login(&self, state: &LoginState) -> Result<Option<PendingLogin>, StoreError> {
+        self.inner.take_login(state).await
+    }
+    async fn put_session(&self, id: &SessionId, session: Session) -> Result<(), StoreError> {
+        self.sessions.lock().unwrap().push(session.expires_at);
+        self.inner.put_session(id, session).await
+    }
+    async fn get_session(&self, id: &SessionId) -> Result<Option<Session>, StoreError> {
+        self.inner.get_session(id).await
+    }
+    async fn delete_session(&self, id: &SessionId) -> Result<(), StoreError> {
+        self.inner.delete_session(id).await
+    }
+}
+
+#[tokio::test]
+async fn store_mode_default_lifetimes_are_10_minutes_and_8_hours() {
+    let store = Arc::new(Recording::default());
+    let rp = Rp::start(Opts {
+        store: Some(store.clone()),
+        login_ttl: None,
+        session_ttl: None,
+        ..Opts::default()
+    })
+    .await;
+    let before = UnixMillis::now();
+    rp.login(&mut Browser::new(), None).await;
+    let after = UnixMillis::now();
+    let within = |at: UnixMillis, ttl: Duration| before.after(ttl) <= at && at <= after.after(ttl);
+
+    let login = store.logins.lock().unwrap()[0];
+    assert!(within(login, Duration::from_secs(10 * 60)), "{login:?}");
+    let session = store.sessions.lock().unwrap()[0];
+    let eight_hours = Duration::from_secs(8 * 60 * 60);
+    assert!(within(session, eight_hours), "{session:?}");
+    // ASVS 4.0.3 V3.3.2 (L2): re-authentication at least every 12 hours.
+    assert!(session <= after.after(Duration::from_secs(12 * 60 * 60)));
+}
+
+#[tokio::test]
+#[ignore = "finding: a same-site page (a sibling subdomain) can POST /auth/logout with the session cookie and end the session; the library's own POST route has no CSRF check beyond SameSite=Lax (browser-based-apps 6.1.3.3, ASVS 4.0.3 V13.2.3)"]
+async fn logout_from_another_origin_does_not_end_the_session() {
+    for mode in [Mode::Store, Mode::Cookie] {
+        let rp = Rp::start(Opts::mode(mode)).await;
+        let mut b = Browser::new();
+        rp.login(&mut b, None).await;
+        b.post_with(
+            &rp.url("/auth/logout"),
+            &[
+                ("origin", "https://evil.app.example"),
+                ("sec-fetch-site", "same-site"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            session_status(&rp, &mut b).await,
+            StatusCode::OK,
+            "{mode:?}"
+        );
+    }
+}

@@ -313,6 +313,27 @@ fn aad_triples_one_apart()
     })
 }
 
+/// Two triples whose parts, joined with nothing between, are the same text but
+/// cut in other places: ("ab", "c", "") and ("a", "bc", "").
+fn aad_triples_cut_elsewhere()
+-> impl Strategy<Value = ((String, String, String), (String, String, String))> {
+    fn cuts(len: usize) -> impl Strategy<Value = (usize, usize)> {
+        (0..=len, 0..=len).prop_map(|(a, b)| (a.min(b), a.max(b)))
+    }
+    ("[ab\",\\\\\\[\\]]{1,8}")
+        .prop_flat_map(|s| {
+            let len = s.len();
+            (Just(s), cuts(len), cuts(len))
+        })
+        .prop_filter_map("same cuts", |(s, (a1, b1), (a2, b2))| {
+            ((a1, b1) != (a2, b2)).then(|| {
+                let cut =
+                    |a: usize, b: usize| (s[..a].to_owned(), s[a..b].to_owned(), s[b..].to_owned());
+                (cut(a1, b1), cut(a2, b2))
+            })
+        })
+}
+
 fn aad_of((issuer, client, name): &(String, String, String)) -> String {
     internals::aad(issuer, client, name)
 }
@@ -346,6 +367,18 @@ proptest! {
         let sealed = internals::seal(&keys, &aad_of(&a), &v).unwrap();
         prop_assert_eq!(internals::open(&keys, &aad_of(&b), &sealed), None);
         prop_assert_eq!(internals::open(&keys, &aad_of(&a), &sealed), Some(v));
+    }
+
+    // The same characters, cut into issuer, client id and name in other
+    // places, are other AADs: ("ab", "c") is not ("a", "bc").
+    #[test]
+    fn the_aad_does_not_depend_on_where_the_parts_end(
+        key in any::<[u8; 32]>(), v in json_value(), (a, b) in aad_triples_cut_elsewhere(),
+    ) {
+        prop_assert_ne!(aad_of(&a), aad_of(&b));
+        let keys = CookieKeys::new(key, []);
+        let sealed = internals::seal(&keys, &aad_of(&a), &v).unwrap();
+        prop_assert_eq!(internals::open(&keys, &aad_of(&b), &sealed), None);
     }
 
     #[test]
@@ -434,7 +467,13 @@ proptest! {
     // 1..=MAX_CHUNKS and a dot is no session.
     #[test]
     fn a_first_chunk_with_a_bad_count_is_no_session(
-        value in "[0-9a-z+.-]{0,20}", rest in "[a-z]{0,10}",
+        value in prop_oneof![
+            "[0-9a-z+.-]{0,20}",
+            // A count, mostly one digit, then a dot: the shape that matters.
+            ("[0-9a-z+-]{0,2}", "[a-z0-9]{0,8}").prop_map(|(c, h)| format!("{c}.{h}")),
+            (0u8..=9, "[a-z0-9]{0,8}").prop_map(|(c, h)| format!("{c}.{h}")),
+        ],
+        rest in "[a-z]{0,10}",
     ) {
         let jar: Jar = (0..4)
             .map(|i| (format!("{CHUNK_PREFIX}{i}"), if i == 0 { value.clone() } else { rest.clone() }))

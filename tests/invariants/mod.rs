@@ -337,8 +337,8 @@ pub fn rotation(old: [u8; 32], new: [u8; 32], other: [u8; 32], value: &Value) ->
 
 /// What a browser does with `Set-Cookie` lines: a set replaces the cookie of
 /// that name, a removal drops it.
-pub fn apply(jar: &Jar, changes: &[Change]) -> Jar {
-    let mut jar = jar.clone();
+pub fn apply(jar: &[(String, String)], changes: &[Change]) -> Jar {
+    let mut jar = jar.to_vec();
     for (name, value) in changes {
         jar.retain(|(n, _)| n != name);
         if let Some(value) = value {
@@ -412,10 +412,10 @@ pub fn session_shrinks(long: &str, short: &str) -> Check {
         return Ok(());
     }
     let first = apply(
-        &vec![],
-        &internals::set_session(long, &vec![]).ok_or("the long session was refused")?,
+        &[],
+        &internals::set_session(long, &[]).ok_or("the long session was refused")?,
     );
-    let written = internals::set_session(short, &vec![]).ok_or("the short session was refused")?;
+    let written = internals::set_session(short, &[]).ok_or("the short session was refused")?;
     let after = apply(&first, &written);
     ensure!(
         join_session(&after).as_deref() == Some(short),
@@ -604,6 +604,7 @@ pub fn login_query_pairs(pairs: &[(String, String)]) -> Check {
 /// - otherwise `auth_time` must be there, and for `prompt=login` be no more
 ///   than the skew before the login began, and for `max_age` be within
 ///   `max_age` plus the skew of now.
+///
 /// Both ways: what the rules accept is accepted, what they refuse is refused.
 pub fn auth_time(
     prompt: Option<&str>,

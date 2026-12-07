@@ -27,13 +27,26 @@ PY
 }
 
 failed=0
+
+# The control: with the code unchanged the test passes, so a failure below is the mutation.
+if cargo test --features internals --test lean_model >/dev/null 2>&1; then
+  echo "control:    the unchanged code agrees with the model"
+else
+  echo "CONTROL FAILED: the unchanged code does not pass the differential test" >&2
+  exit 1
+fi
+
 expect_failure() {
-  local name=$1 test=$2
-  if cargo test --features internals --test lean_model "$test" >/dev/null 2>&1; then
+  local name=$1 test=$2 out
+  if out=$(cargo test --features internals --test lean_model "$test" 2>&1); then
     echo "NOT CAUGHT: $name"
+    failed=1
+  elif grep -q 'could not compile' <<<"$out"; then
+    echo "BROKEN:     $name does not compile"
     failed=1
   else
     echo "caught:     $name"
+    grep -m1 -E 'disagree|did not read back|survived|refused a session|wrote a session' <<<"$out" | cut -c1-150 | sed 's/^/            /' || true
   fi
   cp "$backup"/session.rs "$backup"/axum.rs "$backup"/cookie.rs src/
 }

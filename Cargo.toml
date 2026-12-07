@@ -30,6 +30,9 @@ sqlx = { version = "0.8", optional = true, default-features = false, features = 
 [features]
 dynamodb = ["dep:aws-sdk-dynamodb"]
 postgres = ["dep:sqlx"]
+# Exposes pure internals to the property tests, fuzz targets and the Lean
+# differential test. Not a stable API.
+internals = []
 
 [dev-dependencies]
 jsonwebtoken = "9"

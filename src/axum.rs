@@ -39,9 +39,13 @@ fn presented(headers: &HeaderMap) -> Presented {
         headers
             .get_all(header::COOKIE)
             .iter()
-            .flat_map(|v| v.as_bytes().split(|&b| b == b';'))
-            .filter_map(cookie_pair),
+            .flat_map(|v| cookie_pairs(v.as_bytes())),
     )
+}
+
+/// The pairs one `Cookie` header value holds, under the rules above.
+pub(crate) fn cookie_pairs(value: &[u8]) -> impl Iterator<Item = (String, String)> + '_ {
+    value.split(|&b| b == b';').filter_map(cookie_pair)
 }
 
 fn cookie_pair(pair: &[u8]) -> Option<(String, String)> {

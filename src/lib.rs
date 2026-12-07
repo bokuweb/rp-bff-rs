@@ -25,6 +25,9 @@ mod axum;
 mod config;
 mod cookie;
 mod flow;
+#[cfg(feature = "internals")]
+#[doc(hidden)]
+pub mod internals;
 mod provider;
 mod session;
 mod store;

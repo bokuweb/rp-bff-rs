@@ -77,6 +77,9 @@ that does not is skipped alone. -/
 def cookiePairs (header : Bytes) : List (Bytes × Bytes) :=
   (splitOn 0x3B header).filterMap cookiePair
 
+theorem isWsp_iff {c : UInt8} : isWsp c = true ↔ c = 0x20 ∨ c = 0x09 := by
+  simp [isWsp]
+
 /-! ## Facts about `stripWsp` -/
 
 theorem dropWhile_frame (p : UInt8 → Bool) (l : Bytes) :
@@ -86,11 +89,12 @@ theorem dropWhile_frame (p : UInt8 → Bool) (l : Bytes) :
 
 /-- What `stripWsp` leaves is the input with SP and HTAB taken off both ends. -/
 theorem stripWsp_frame (b : Bytes) :
-    ∃ pre post, (∀ c ∈ pre, isWsp c = true) ∧ (∀ c ∈ post, isWsp c = true) ∧
+    ∃ pre post, (∀ c ∈ pre, c = 0x20 ∨ c = 0x09) ∧ (∀ c ∈ post, c = 0x20 ∨ c = 0x09) ∧
       b = pre ++ stripWsp b ++ post := by
   obtain ⟨pre, hpre, h1⟩ := dropWhile_frame isWsp b
   obtain ⟨post', hpost', h2⟩ := dropWhile_frame isWsp (b.dropWhile isWsp).reverse
-  refine ⟨pre, post'.reverse, hpre, fun c hc => hpost' c (by simpa using hc), ?_⟩
+  refine ⟨pre, post'.reverse, fun c hc => isWsp_iff.mp (hpre c hc),
+    fun c hc => isWsp_iff.mp (hpost' c (by simpa using hc)), ?_⟩
   have : (b.dropWhile isWsp) = (stripWsp b) ++ post'.reverse := by
     have h3 := congrArg List.reverse h2
     simp only [List.reverse_append, List.reverse_reverse] at h3
@@ -125,7 +129,7 @@ theorem cookiePair_name_token {p n v : Bytes} (h : cookiePair p = some (n, v)) :
 decoded and nothing else is trimmed. -/
 theorem cookiePair_name_framed {p n v : Bytes} (h : cookiePair p = some (n, v)) :
     ∃ pre post rest,
-      (∀ c ∈ pre, isWsp c = true) ∧ (∀ c ∈ post, isWsp c = true) ∧
+      (∀ c ∈ pre, c = 0x20 ∨ c = 0x09) ∧ (∀ c ∈ post, c = 0x20 ∨ c = 0x09) ∧
       p = pre ++ n ++ post ++ 0x3D :: rest := by
   unfold cookiePair at h
   split at h
@@ -157,7 +161,7 @@ exactly, with at most SP and HTAB around it: there is no way to a cookie that
 a browser would not treat as the `__Host-` one. -/
 theorem cookiePair_host {p v : Bytes} (h : cookiePair p = some (hostSession, v)) :
     ∃ pre post rest,
-      (∀ c ∈ pre, isWsp c = true) ∧ (∀ c ∈ post, isWsp c = true) ∧
+      (∀ c ∈ pre, c = 0x20 ∨ c = 0x09) ∧ (∀ c ∈ post, c = 0x20 ∨ c = 0x09) ∧
       p = pre ++ hostSession ++ post ++ 0x3D :: rest :=
   cookiePair_name_framed h
 
@@ -172,7 +176,7 @@ theorem cookiePairs_sound {h n v : Bytes} (hmem : (n, v) ∈ cookiePairs h) :
 (SP|HTAB)* `__Host-bff-session` (SP|HTAB)* `=` ... . -/
 theorem cookiePairs_host {h v : Bytes} (hmem : (hostSession, v) ∈ cookiePairs h) :
     ∃ piece pre post rest, piece ∈ splitOn 0x3B h ∧
-      (∀ c ∈ pre, isWsp c = true) ∧ (∀ c ∈ post, isWsp c = true) ∧
+      (∀ c ∈ pre, c = 0x20 ∨ c = 0x09) ∧ (∀ c ∈ post, c = 0x20 ∨ c = 0x09) ∧
       piece = pre ++ hostSession ++ post ++ 0x3D :: rest := by
   obtain ⟨piece, hpiece, _, hp⟩ := cookiePairs_sound hmem
   obtain ⟨pre, post, rest, h1, h2, h3⟩ := cookiePair_host hp

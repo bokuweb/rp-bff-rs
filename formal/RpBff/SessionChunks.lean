@@ -410,6 +410,7 @@ theorem setSession_spec {sealed : Bytes} {jar : Jar} {changes : List Change}
     ∃ n : Nat, 1 ≤ n ∧ n ≤ maxChunks ∧ n = (sealed.length + 2 + chunkBytes - 1) / chunkBytes ∧
       ∃ stale : List Nat,
         (∀ i ∈ stale, n ≤ i ∧ ∃ v, (chunkName i, v) ∈ jar) ∧
+        (∀ nv ∈ jar, ∀ i, chunkIndex nv.1 = some i → n ≤ i → i ∈ stale) ∧
         changes = setChunks 0 (chunk (decimal n ++ 0x2E :: sealed)) ++
           stale.map fun i => .remove (chunkName i) := by
   unfold setSession at h
@@ -421,24 +422,27 @@ theorem setSession_spec {sealed : Bytes} {jar : Jar} {changes : List Change}
     subst h
     have hn4 : (sealed.length + 2 + chunkBytes - 1) / chunkBytes ≤ maxChunks := by
       simpa using hc
-    refine ⟨_, ?_, hn4, rfl, _, ?_, rfl⟩
-    · simp only [chunkBytes]; omega
+    have hn1 : 1 ≤ (sealed.length + 2 + chunkBytes - 1) / chunkBytes := by
+      simp only [chunkBytes]; omega
+    have hlen := value_chunks_length sealed _ hn1 (by simpa [maxChunks] using hn4) rfl
+    refine ⟨_, hn1, hn4, rfl, _, ?_, ?_, rfl⟩
     · intro i hi
       simp only [List.mem_filter, List.mem_filterMap, decide_eq_true_eq] at hi
       obtain ⟨⟨nv, hnv, hidx⟩, hge⟩ := hi
-      have hlen := value_chunks_length sealed _ (by simp only [chunkBytes]; omega)
-        (by simpa [maxChunks] using hn4) rfl
       refine ⟨by omega, nv.2, ?_⟩
       have := chunkIndex_canonical hidx
       rw [← this]
       exact hnv
+    · intro nv hnv i hidx hge
+      simp only [List.mem_filter, List.mem_filterMap, decide_eq_true_eq]
+      exact ⟨⟨nv, hnv, hidx⟩, by omega⟩
 
 
 /-- What `set_session` writes, `join_session` reads back, whatever else the jar holds. -/
 theorem join_set {sealed : Bytes} {jar : Jar} {changes : List Change}
     (h : setSession sealed jar = some changes) :
     joinSession (applyAll jar changes) = some sealed := by
-  obtain ⟨n, hn1, hn4, hn, stale, hstale, rfl⟩ := setSession_spec h
+  obtain ⟨n, hn1, hn4, hn, stale, hstale, _, rfl⟩ := setSession_spec h
   have hn4' : n ≤ 4 := hn4
   have hlen := value_chunks_length sealed n hn1 hn4' hn
   have hshape : chunk (decimal n ++ 0x2E :: sealed) =
@@ -561,8 +565,8 @@ theorem setChunks_mem {i : Nat} {cs : List Bytes} {nm v : Bytes}
 /-- No cookie `set_session` writes is over `CHUNK_BYTES`, so each fits a browser's cookie. -/
 theorem setSession_chunks_bounded {sealed : Bytes} {jar : Jar} {changes : List Change}
     (h : setSession sealed jar = some changes) :
-    ∀ nm v, Change.set nm v ∈ changes → v.length ≤ chunkBytes := by
-  obtain ⟨n, _, _, _, stale, _, rfl⟩ := setSession_spec h
+    ∀ nm v, Change.set nm v ∈ changes → v.length ≤ 3800 := by
+  obtain ⟨n, _, _, _, stale, _, _, rfl⟩ := setSession_spec h
   intro nm v hv
   rcases List.mem_append.mp hv with hv | hv
   · exact chunk_le _ v (setChunks_mem hv)
@@ -574,7 +578,7 @@ theorem setSession_removes_only_stale {sealed : Bytes} {jar : Jar} {changes : Li
     (h : setSession sealed jar = some changes) :
     ∃ n, 1 ≤ n ∧ n ≤ maxChunks ∧ ∀ nm, Change.remove nm ∈ changes →
       ∃ i v, n ≤ i ∧ nm = chunkName i ∧ (nm, v) ∈ jar := by
-  obtain ⟨n, h1, h4, _, stale, hstale, rfl⟩ := setSession_spec h
+  obtain ⟨n, h1, h4, _, stale, hstale, _, rfl⟩ := setSession_spec h
   refine ⟨n, h1, h4, fun nm hnm => ?_⟩
   rcases List.mem_append.mp hnm with hnm | hnm
   · -- a `remove` is never among the sets
@@ -684,5 +688,25 @@ theorem clear_removes_only_sent_chunks {jar : Jar} {nm : Bytes}
   obtain ⟨nv, hnv, hidx⟩ := List.mem_filterMap.mp (mem_sortedUniq.mp hi)
   have := chunkIndex_canonical hidx
   exact ⟨i, nv.2, rfl, by rw [← this]; exact hnv⟩
+
+/-- A write leaves the browser no chunk cookie it sent above the new session's last chunk
+(`join_set` already says such a chunk would be ignored; this says it is gone). -/
+theorem setSession_clears_stale {sealed : Bytes} {jar : Jar} {changes : List Change}
+    (h : setSession sealed jar = some changes) :
+    ∃ n, 1 ≤ n ∧ n ≤ maxChunks ∧ ∀ nm v i, (nm, v) ∈ jar → chunkIndex nm = some i → n ≤ i →
+      get (applyAll jar changes) nm = none := by
+  obtain ⟨n, h1, h4, _, stale, _, hcomplete, rfl⟩ := setSession_spec h
+  refine ⟨n, h1, h4, fun nm v i hmem hidx hge => ?_⟩
+  rw [applyAll_append]
+  apply get_applyAll_removes
+  · intro c hc
+    simp only [List.mem_map] at hc
+    obtain ⟨i, _, rfl⟩ := hc
+    exact ⟨_, rfl⟩
+  · right
+    have hi := hcomplete (nm, v) hmem i hidx hge
+    have hname := chunkIndex_canonical hidx
+    simp only [List.mem_map]
+    exact ⟨i, hi, by rw [hname]⟩
 
 end RpBff.Session

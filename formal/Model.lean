@@ -98,6 +98,8 @@ partial def loop (input : IO.FS.Stream) (output : IO.FS.Stream) : IO Unit := do
   else
     let line := String.ofList (line.toList.filter fun c => c ≠ '\n' && c ≠ '\r')
     output.putStrLn (answer line)
+    -- One answer per request, at once: the Rust side reads each batch before it sends the next.
+    output.flush
     loop input output
 
 def main : IO Unit := do

@@ -40,6 +40,7 @@ elab "#audit " ids:ident* : command => do
   RpBff.Session.chunkName_injective RpBff.Session.join_set
   RpBff.Session.join_ignores_other_cookies RpBff.Session.setSession_refuses_iff
   RpBff.Session.setSession_chunks_bounded RpBff.Session.setSession_removes_only_stale
+  RpBff.Session.setSession_clears_stale
   RpBff.Session.clear_then_no_session RpBff.Session.clear_removes_only_sent_chunks
 
 -- M4: login redemption

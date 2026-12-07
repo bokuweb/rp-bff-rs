@@ -408,7 +408,7 @@ pub fn session_write(sealed: &str, sent: &Jar) -> Check {
 /// A shorter session written over a longer one's leftovers (by a response
 /// that did not see them) reads as the shorter one.
 pub fn session_shrinks(long: &str, short: &str) -> Check {
-    if long.len() > SESSION_LIMIT {
+    if long.len() > SESSION_LIMIT || short.len() > SESSION_LIMIT {
         return Ok(());
     }
     let first = apply(

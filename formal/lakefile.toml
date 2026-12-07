@@ -1,6 +1,6 @@
 name = "rpbff"
 version = "0.1.0"
-defaultTargets = ["RpBff"]
+defaultTargets = ["RpBff", "rpbff-model"]
 
 # A proof that does not check is an error; a `sorry` is a warning in Lean, so
 # warnings fail the build too. `RpBff/Audit.lean` also pins the axioms each
@@ -10,3 +10,7 @@ warningAsError = true
 
 [[lean_lib]]
 name = "RpBff"
+
+[[lean_exe]]
+name = "rpbff-model"
+root = "Model"

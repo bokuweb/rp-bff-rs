@@ -1,8 +1,9 @@
 //! A realistic app embedding `rp-bff`: the BFF routes, an app-owned state
 //! (per-user notes), a CSRF guard, and a choice of session store.
 //!
-//! Routes: `GET /` (HTML), `GET /api/me`, `GET|POST /api/notes`, and the
-//! crate's `/auth/login`, `/auth/callback`, `POST /auth/logout`, `/auth/session`.
+//! Routes: `GET /` (HTML), `GET /api/me`, `GET|POST /api/notes`,
+//! `GET /sensitive` (wants a login from the last five minutes; see
+//! `AuthSession::auth_time`), and the crate's `/auth/login`, `/auth/callback`, `POST /auth/logout`, `/auth/session`.
 //!
 //! # Do I need a database?
 //!

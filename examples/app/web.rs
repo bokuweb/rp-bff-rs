@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use axum::{
@@ -18,6 +19,9 @@ use serde_json::{Value, json};
 
 const MAX_NOTE_CHARS: usize = 500;
 const MAX_NOTES_PER_USER: usize = 100;
+
+/// How recent a login `/sensitive` asks for.
+const RECENT_LOGIN: Duration = Duration::from_secs(5 * 60);
 
 /// App data. Notes are keyed by the user's `sub` and kept in memory, so they
 /// are per instance. Real app data would go in the app's own database; it has
@@ -41,8 +45,48 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(index))
         .route("/api/me", get(me))
         .route("/api/notes", get(list_notes).post(add_note))
+        .route(SENSITIVE_PATH, get(sensitive))
         .merge(state.bff.router())
         .with_state(state)
+}
+
+const SENSITIVE_PATH: &str = "/sensitive";
+
+/// A page that wants a login from the last `RECENT_LOGIN`, as a step before
+/// something sensitive would. The session says when the user authenticated
+/// (`AuthSession::auth_time`); if that is missing or old, or there is no
+/// session, the browser goes to `/auth/login?prompt=login`, and the callback
+/// refuses any ID token that does not show a login after that request began.
+///
+/// The check lives here, not in the redirect: the query string is the
+/// browser's, so a request that skips the redirect gets the same answer.
+async fn sensitive(auth: Result<AuthSession, AuthRejection>) -> Response {
+    let recent = match &auth {
+        Ok(auth) => auth
+            .auth_time()
+            .and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age <= RECENT_LOGIN),
+        Err(_) => false,
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    match auth {
+        Ok(auth) if recent => {
+            let page = layout(&format!(
+                "<p>Recent login confirmed for {}.</p>",
+                escape(auth.sub())
+            ));
+            (headers, Html(page)).into_response()
+        }
+        Err(rejection @ AuthRejection::Internal) => rejection.into_response(),
+        _ => (
+            headers,
+            Redirect::to(&format!(
+                "/auth/login?prompt=login&return_to={SENSITIVE_PATH}"
+            )),
+        )
+            .into_response(),
+    }
 }
 
 /// CSRF guard for state-changing routes. The session cookie is SameSite=Lax,

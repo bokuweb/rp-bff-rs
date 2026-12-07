@@ -33,27 +33,39 @@ check(res.status === 200 && (await res.text()).includes('/auth/login'), 'logged-
 res = await go(`${RP}/api/me`);
 check(res.status === 401, `/api/me without a session -> ${res.status}`);
 
+// Follows the OP's pages from an authorize URL to the RP's callback URL,
+// answering its login form (and its consent form) as the user would.
+// `askedForPassword` says whether the OP showed its login form on the way.
+let askedForPassword = false;
+async function authorize(authzUrl) {
+  askedForPassword = false;
+  let url = authzUrl, callback;
+  for (let hop = 0; hop < 12 && !callback; hop++) {
+    let r = await go(url);
+    if (r.status >= 300 && r.status < 400) {
+      url = loc(r, url);
+      if (url.startsWith(`${RP}/auth/callback`)) callback = url;
+      continue;
+    }
+    const html = await r.text();
+    const action = new URL((html.match(/<form[^>]*action="([^"]+)"/) ?? [])[1], url).toString();
+    askedForPassword ||= html.includes('name="login"');
+    const body = html.includes('name="login"') ? 'prompt=login&login=alice&password=x' : 'prompt=consent';
+    r = await go(action, { method: 'POST', headers: form, body });
+    url = loc(r, url);
+    if (url.startsWith(`${RP}/auth/callback`)) callback = url;
+  }
+  return callback;
+}
+
 res = await go(`${RP}/auth/login?return_to=/`);
 const authz = new URL(loc(res, RP));
 check(res.status === 303, `/auth/login -> ${res.status}`);
 check(authz.searchParams.get('code_challenge_method') === 'S256' && authz.searchParams.get('nonce') && authz.searchParams.get('state'),
   'authorize request has S256, nonce and state');
+check(!authz.searchParams.has('prompt') && !authz.searchParams.has('max_age'), 'a plain login sends neither prompt nor max_age');
 
-let url = authz.toString(), callback;
-for (let hop = 0; hop < 12 && !callback; hop++) {
-  res = await go(url);
-  if (res.status >= 300 && res.status < 400) {
-    url = loc(res, url);
-    if (url.startsWith(`${RP}/auth/callback`)) callback = url;
-    continue;
-  }
-  const html = await res.text();
-  const action = new URL((html.match(/<form[^>]*action="([^"]+)"/) ?? [])[1], url).toString();
-  const body = html.includes('name="login"') ? 'prompt=login&login=alice&password=x' : 'prompt=consent';
-  res = await go(action, { method: 'POST', headers: form, body });
-  url = loc(res, url);
-  if (url.startsWith(`${RP}/auth/callback`)) callback = url;
-}
+const callback = await authorize(authz.toString());
 check(callback, 'OP sent the browser back to the callback');
 check(new URL(callback).searchParams.get('iss') === 'http://localhost:4000', 'callback carries the RFC 9207 iss');
 
@@ -70,6 +82,30 @@ res = await go(`${RP}/api/notes`);
 check((await res.json()).includes('hello'), 'the note was saved');
 res = await go(`${RP}/api/notes`, { method: 'POST', headers: { ...form, origin: 'https://evil.example', 'sec-fetch-site': 'cross-site' }, body: 'text=x' });
 check(res.status === 403, `cross-site note POST -> ${res.status}`);
+
+// prompt and max_age. The OP now has a session for alice, so only an explicit
+// prompt=login makes it ask for the password again.
+res = await go(`${RP}/auth/login?return_to=/sensitive&prompt=none&max_age=-1`);
+const dropped = new URL(loc(res, RP)).searchParams;
+check(res.status === 303 && !dropped.has('prompt') && !dropped.has('max_age'),
+  'prompt=none and max_age=-1 are not forwarded to the OP');
+
+res = await go(`${RP}/sensitive`);
+const reauth = new URL(loc(res, RP));
+check(res.status === 303 && reauth.pathname === '/auth/login' && reauth.searchParams.get('prompt') === 'login',
+  `/sensitive without a recent login sends the browser to /auth/login?prompt=login (${res.status} ${reauth.pathname}${reauth.search})`);
+
+res = await go(reauth.toString());
+const reauthz = new URL(loc(res, RP));
+check(res.status === 303 && reauthz.searchParams.get('prompt') === 'login' && reauthz.searchParams.get('max_age') === '0',
+  'the authorize request carries prompt=login and max_age=0');
+const reCallback = await authorize(reauthz.toString());
+check(askedForPassword, 'the OP asked for the password again despite its session');
+check(reCallback, 'the OP sent the browser back after the second login');
+res = await go(reCallback);
+check(res.status === 303 && res.headers.get('location') === '/sensitive', `second callback -> ${res.status} ${res.headers.get('location')}`);
+res = await go(`${RP}/sensitive`);
+check(res.status === 200 && (await res.text()).includes('Recent login confirmed'), `/sensitive after the prompt=login login -> ${res.status}`);
 
 if (RP_B) {
   res = await go(`${RP_B}/api/me`);

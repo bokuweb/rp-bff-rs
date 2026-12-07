@@ -139,7 +139,7 @@ async fn index(
 }
 
 fn logged_out_page() -> String {
-    layout(r#"<p><a href="/auth/login?return_to=/">ログイン</a></p>"#)
+    layout(r#"<p><a href="/auth/login?return_to=/">Log in</a></p>"#)
 }
 
 fn logged_in_page(auth: &AuthSession, notes: &[String]) -> String {
@@ -156,13 +156,13 @@ fn logged_in_page(auth: &AuthSession, notes: &[String]) -> String {
     layout(&format!(
         r#"<p>sub: {sub}</p>
 {email}
-<h2>ノート</h2>
+<h2>Notes</h2>
 <ul>{items}</ul>
 <form method="post" action="/api/notes">
   <input name="text" maxlength="{MAX_NOTE_CHARS}" required>
-  <button>追加</button>
+  <button>Add</button>
 </form>
-<form method="post" action="/auth/logout"><button>ログアウト</button></form>"#,
+<form method="post" action="/auth/logout"><button>Log out</button></form>"#,
         sub = escape(auth.sub()),
     ))
 }
@@ -170,7 +170,7 @@ fn logged_in_page(auth: &AuthSession, notes: &[String]) -> String {
 fn layout(body: &str) -> String {
     format!(
         r#"<!doctype html>
-<html lang="ja"><head><meta charset="utf-8"><title>rp-bff example</title></head>
+<html lang="en"><head><meta charset="utf-8"><title>rp-bff example</title></head>
 <body><h1>rp-bff example</h1>
 {body}
 </body></html>

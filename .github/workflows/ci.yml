@@ -38,5 +38,27 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test
+      - run: cargo test --features internals
       # The store conformance tests run against the Postgres and DynamoDB services above.
       - run: cargo test --all-features
+  lean:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.elan/toolchains
+          key: elan-${{ runner.os }}-${{ hashFiles('formal/lean-toolchain') }}
+      - name: Check the proofs and build the model
+        working-directory: formal
+        run: lake build
+      - name: Differential test, Rust against the Lean models
+        run: cargo test --features internals --test lean_model -- --nocapture
+        env:
+          RP_BFF_LEAN_MODEL: ${{ github.workspace }}/formal/.lake/build/bin/rpbff-model

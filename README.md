@@ -113,3 +113,7 @@ Whether you need a database depends on how many processes you run. With one proc
 ## Testing against a real OP
 
 `e2e/run.sh basic` (or `post`) connects the example app to [oidc-provider](https://github.com/panva/node-oidc-provider), an OpenID Certified Node implementation. It runs a login, a protected route, the rejection of a replayed callback, and a logout. It needs Node.
+
+## Formal verification
+
+The security-critical pure logic is modelled and proved in Lean 4 ([formal/](formal/)): `ReturnTo::parse` yields only a printable ASCII path on this site, the `Cookie` header reader names the session cookie only in its exact `__Host-` spelling, and a sealed session split over cookies reads back what was written. A design-level model shows that a login yields at most one session when `take_login` is atomic, and that it can yield two when it is not. `tests/lean_model.rs` runs the Rust functions and the models on the same generated inputs and fails on any difference. Run `cd formal && lake build` to check the proofs. [formal/README.md](formal/README.md) says what is and is not covered.

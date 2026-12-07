@@ -576,10 +576,10 @@ theorem setSession_chunks_bounded {sealed : Bytes} {jar : Jar} {changes : List C
 never another cookie. -/
 theorem setSession_removes_only_stale {sealed : Bytes} {jar : Jar} {changes : List Change}
     (h : setSession sealed jar = some changes) :
-    ∃ n, 1 ≤ n ∧ n ≤ maxChunks ∧ ∀ nm, Change.remove nm ∈ changes →
+    ∃ n, 1 ≤ n ∧ n ≤ maxChunks ∧ n = (sealed.length + 2 + chunkBytes - 1) / chunkBytes ∧ ∀ nm, Change.remove nm ∈ changes →
       ∃ i v, n ≤ i ∧ nm = chunkName i ∧ (nm, v) ∈ jar := by
-  obtain ⟨n, h1, h4, _, stale, hstale, _, rfl⟩ := setSession_spec h
-  refine ⟨n, h1, h4, fun nm hnm => ?_⟩
+  obtain ⟨n, h1, h4, hn, stale, hstale, _, rfl⟩ := setSession_spec h
+  refine ⟨n, h1, h4, hn, fun nm hnm => ?_⟩
   rcases List.mem_append.mp hnm with hnm | hnm
   · -- a `remove` is never among the sets
     exfalso
@@ -693,10 +693,11 @@ theorem clear_removes_only_sent_chunks {jar : Jar} {nm : Bytes}
 (`join_set` already says such a chunk would be ignored; this says it is gone). -/
 theorem setSession_clears_stale {sealed : Bytes} {jar : Jar} {changes : List Change}
     (h : setSession sealed jar = some changes) :
-    ∃ n, 1 ≤ n ∧ n ≤ maxChunks ∧ ∀ nm v i, (nm, v) ∈ jar → chunkIndex nm = some i → n ≤ i →
+    ∃ n, 1 ≤ n ∧ n ≤ maxChunks ∧ n = (sealed.length + 2 + chunkBytes - 1) / chunkBytes ∧
+      ∀ nm v i, (nm, v) ∈ jar → chunkIndex nm = some i → n ≤ i →
       get (applyAll jar changes) nm = none := by
-  obtain ⟨n, h1, h4, _, stale, _, hcomplete, rfl⟩ := setSession_spec h
-  refine ⟨n, h1, h4, fun nm v i hmem hidx hge => ?_⟩
+  obtain ⟨n, h1, h4, hn, stale, _, hcomplete, rfl⟩ := setSession_spec h
+  refine ⟨n, h1, h4, hn, fun nm v i hmem hidx hge => ?_⟩
   rw [applyAll_append]
   apply get_applyAll_removes
   · intro c hc

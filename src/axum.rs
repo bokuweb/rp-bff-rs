@@ -145,8 +145,11 @@ impl AuthSession {
     /// started asked for.
     ///
     /// The time is the OP's word. Every login refuses an `auth_time` more
-    /// than `AUTH_TIME_SKEW` (30 s) after the callback's clock, so it is never
-    /// far in the future.
+    /// than 30 s after the callback's clock, so it is never far in the
+    /// future, but it can be slightly ahead when the OP's clock is. Measure
+    /// its age with `SystemTime::now().duration_since(t).unwrap_or_default()`,
+    /// not `t.elapsed()`, which fails for a time ahead of the clock and would
+    /// make a fresh login look stale.
     pub fn auth_time(&self) -> Option<SystemTime> {
         let millis = self.session.auth_time?.0;
         UNIX_EPOCH.checked_add(Duration::from_millis(millis))

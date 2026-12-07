@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use axum::{
@@ -64,7 +64,10 @@ async fn sensitive(auth: Result<AuthSession, AuthRejection>) -> Response {
     let recent = match &auth {
         Ok(auth) => auth
             .auth_time()
-            .and_then(|at| at.elapsed().ok())
+            // An auth_time slightly ahead of this clock (the crate refuses
+            // more than 30 s) counts as now; `elapsed()` would call it an
+            // error and send a fresh login straight back to the OP.
+            .map(|at| SystemTime::now().duration_since(at).unwrap_or_default())
             .is_some_and(|age| age <= RECENT_LOGIN),
         Err(_) => false,
     };

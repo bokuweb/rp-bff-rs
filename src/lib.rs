@@ -29,6 +29,7 @@ mod flow;
 #[doc(hidden)]
 pub mod internals;
 mod provider;
+mod reauth;
 mod session;
 mod store;
 
@@ -41,6 +42,7 @@ pub use axum::{AuthRejection, AuthSession};
 pub use config::{ClientAuth, Config, ConfigError};
 pub use cookie::{CookieKeys, KeyError};
 pub use provider::ProviderError;
+pub use reauth::{MaxAge, Prompt, Reauth};
 pub use session::{
     Deployment, LoginKey, LoginState, PendingLogin, ReturnTo, Session, SessionId, UnixMillis,
 };
@@ -171,6 +173,7 @@ impl Bff {
         &self,
         presented: &Presented,
         return_to: ReturnTo,
+        reauth: Reauth,
     ) -> Result<(Url, StartedLogin), Failure> {
         let Inner {
             config,
@@ -180,13 +183,16 @@ impl Bff {
             ..
         } = &*self.inner;
         let state = LoginState::generate();
-        let auth = provider.authorize(&state);
+        let auth = provider.authorize(&state, &reauth);
+        let started_at = UnixMillis::now();
         let login = PendingLogin {
             deployment: deployment.clone(),
             nonce: auth.nonce,
             pkce_verifier: auth.pkce_verifier,
             return_to,
-            expires_at: UnixMillis::now().after(config.login_ttl),
+            expires_at: started_at.after(config.login_ttl),
+            reauth,
+            started_at,
         };
         let cookie_name =
             cookie::login_cookie_name(state.as_str()).expect("a generated state is state-like");
@@ -291,6 +297,18 @@ impl Bff {
             .await
             .map_err(|e| Rejection::IdToken(e.to_string()))?;
 
+        let auth_time = claims.auth_time().map(|t| {
+            // Before 1970 is not a time anyone authenticated; it reads as the
+            // oldest there is, and fails any freshness check.
+            UnixMillis(u64::try_from(t.timestamp_millis()).unwrap_or(0))
+        });
+        flow::check_auth_time(
+            &login.reauth,
+            auth_time,
+            login.started_at,
+            UnixMillis::now(),
+        )?;
+
         let claims_json = serde_json::to_value(&claims)
             .map_err(|e| Rejection::IdToken(format!("claims are not JSON: {e}")))?;
         let session = Session {
@@ -301,6 +319,7 @@ impl Bff {
             access_token: tokens.access_token,
             access_token_expires_at: tokens.access_token_expires_at,
             expires_at: UnixMillis::now().after(config.session_ttl),
+            auth_time,
         };
         let mut cookies = match storage {
             Storage::Store(store) => {

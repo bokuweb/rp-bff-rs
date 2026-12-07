@@ -20,7 +20,7 @@ struct Input {
     prompt: Option<Word>,
     max_age: Option<Number>,
     auth_time: Option<Time>,
-    started_back: u64,
+    started_back: u32,
     now: u64,
 }
 
@@ -39,10 +39,12 @@ enum Number {
     Other(String),
 }
 
-/// A time given by where it stands against `now`, or by itself.
+/// A time given by where it stands against `now` or against the start of the
+/// login, or by itself.
 #[derive(Arbitrary, Debug)]
 enum Time {
     Near(i32),
+    NearStart(i32),
     Exactly(u64),
 }
 
@@ -77,15 +79,17 @@ fuzz_target!(|input: Input| {
         Number::Secs(s) => s.to_string(),
         Number::Other(s) => s,
     });
+    let started_at = input.now.saturating_sub(u64::from(input.started_back));
     let auth_time = input.auth_time.map(|t| match t {
         Time::Near(d) => input.now.saturating_add_signed(i64::from(d)),
+        Time::NearStart(d) => started_at.saturating_add_signed(i64::from(d)),
         Time::Exactly(t) => t,
     });
     check(invariants::auth_time(
         prompt.as_deref(),
         max_age.as_deref(),
         auth_time,
-        input.now.saturating_sub(input.started_back),
+        started_at,
         input.now,
     ));
 });

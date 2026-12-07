@@ -42,8 +42,13 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 aws-config = { version = "1.13", default-features = false, features = ["default-https-client", "rt-tokio", "credentials-process", "sso"] }
 # A TLS server with an untrusted certificate, for the certificate check test.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+proptest = "1"
 
 [[example]]
 name = "app"
 test = true
 required-features = ["dynamodb", "postgres"]
+
+[[test]]
+name = "lean_model"
+required-features = ["internals"]

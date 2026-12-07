@@ -44,6 +44,11 @@ aws-config = { version = "1.13", default-features = false, features = ["default-
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 proptest = "1"
 
+# Property tests read the pure functions through `rp_bff::internals`.
+[[test]]
+name = "properties"
+required-features = ["internals"]
+
 [[example]]
 name = "app"
 test = true

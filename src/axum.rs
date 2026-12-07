@@ -230,7 +230,7 @@ fn no_store(mut response: Response) -> Response {
 /// parses; one that does not (a repeat, a `prompt=none`, a `max_age` of `-1`)
 /// is dropped by itself, as a `return_to` that is not a local path becomes
 /// `/`. Anything else in the query is ignored.
-fn login_params(pairs: &[(String, String)]) -> (ReturnTo, Reauth) {
+pub(crate) fn login_params(pairs: &[(String, String)]) -> (ReturnTo, Reauth) {
     let once = |name: &str| {
         let mut found = pairs.iter().filter(|(k, _)| k == name).map(|(_, v)| v);
         match (found.next(), found.next()) {

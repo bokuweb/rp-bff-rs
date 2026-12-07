@@ -1,11 +1,14 @@
 //! The login decisions, free of HTTP and of any framework.
 
-use std::fmt;
+use std::{fmt, time::Duration};
 
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 
-use crate::session::{PendingLogin, Session, UnixMillis};
+use crate::{
+    reauth::{Prompt, Reauth},
+    session::{PendingLogin, Session, UnixMillis},
+};
 
 /// The query string of the authorization response.
 #[derive(Debug, Default, Deserialize)]
@@ -32,6 +35,10 @@ pub enum Rejection {
     NoCode,
     TokenExchange(String),
     IdToken(String),
+    AuthTimeMissing,
+    AuthTimeInTheFuture,
+    AuthTimeBeforeLogin,
+    AuthTimeTooOld,
 }
 
 impl fmt::Display for Rejection {
@@ -53,6 +60,14 @@ impl fmt::Display for Rejection {
             Self::NoCode => f.write_str("no code in the response"),
             Self::TokenExchange(e) => write!(f, "token exchange failed: {e:?}"),
             Self::IdToken(e) => write!(f, "ID token rejected: {e:?}"),
+            Self::AuthTimeMissing => f.write_str(
+                "the login asked for prompt=login or max_age, but the ID token has no auth_time",
+            ),
+            Self::AuthTimeInTheFuture => f.write_str("auth_time is in the future"),
+            Self::AuthTimeBeforeLogin => {
+                f.write_str("prompt=login was asked, but auth_time is from before the login began")
+            }
+            Self::AuthTimeTooOld => f.write_str("auth_time is older than the max_age asked for"),
         }
     }
 }
@@ -103,6 +118,52 @@ pub fn check_response<'a>(
         None => {}
     }
     query.code.as_deref().ok_or(Rejection::NoCode)
+}
+
+/// How far apart the OP's clock and ours may be before a login is refused
+/// for it. Clocks kept by NTP differ by well under a second; a few seconds is
+/// a misconfigured VM. 30 seconds covers both, and is also what the
+/// `prompt=login` check gives away: an `auth_time` from at most this long
+/// before the login began is taken as made after it. Small beside any
+/// `max_age` worth asking for, and the app can still read `auth_time` from the
+/// session and demand more.
+pub const AUTH_TIME_SKEW: Duration = Duration::from_secs(30);
+
+/// OIDC Core 3.1.3.7 step 13: when the login asked for `prompt=login` or a
+/// `max_age`, the ID token must carry an `auth_time` that shows the user
+/// authenticated as asked.
+/// - Both: `auth_time` is present, and not after `now` by more than the skew
+///   (a claim from the future proves nothing about freshness).
+/// - `prompt=login`: `auth_time >= started_at - skew`, the user authenticated
+///   after this login began.
+/// - `max_age`: `auth_time + max_age >= now - skew`. `now` is the callback's,
+///   so the time the user spent at the OP after authenticating counts.
+///
+/// All arithmetic saturates, so an `auth_time` near `u64::MAX` is a
+/// future claim, never a wrapped one.
+pub fn check_auth_time(
+    requested: &Reauth,
+    auth_time: Option<UnixMillis>,
+    started_at: UnixMillis,
+    now: UnixMillis,
+) -> Result<(), Rejection> {
+    if !requested.needs_auth_time() {
+        return Ok(());
+    }
+    let auth_time = auth_time.ok_or(Rejection::AuthTimeMissing)?;
+    if auth_time > now.after(AUTH_TIME_SKEW) {
+        return Err(Rejection::AuthTimeInTheFuture);
+    }
+    if requested.prompt == Some(Prompt::Login) && auth_time < started_at.before(AUTH_TIME_SKEW) {
+        return Err(Rejection::AuthTimeBeforeLogin);
+    }
+    if let Some(max_age) = requested.max_age {
+        let max_age = Duration::from_secs(max_age.secs().into());
+        if auth_time.after(max_age) < now.before(AUTH_TIME_SKEW) {
+            return Err(Rejection::AuthTimeTooOld);
+        }
+    }
+    Ok(())
 }
 
 /// `POST /auth/logout` goes ahead only for a request from the app's own
@@ -239,6 +300,8 @@ mod tests {
             pkce_verifier: "v".into(),
             return_to: ReturnTo::root(),
             expires_at,
+            reauth: Reauth::default(),
+            started_at: UnixMillis(0),
         };
         assert!(accept_login(Some(login(now.after(Duration::from_secs(1)))), now).is_ok());
         assert_eq!(
@@ -249,5 +312,207 @@ mod tests {
             accept_login(None, now).unwrap_err(),
             Rejection::UnknownLogin
         );
+    }
+
+    mod auth_time {
+        use super::*;
+        use crate::reauth::MaxAge;
+
+        const SKEW_MS: u64 = 30_000;
+        const NOW: u64 = 10_000_000_000;
+        const STARTED: u64 = NOW - 5_000;
+
+        fn ask(prompt: Option<&str>, max_age: Option<&str>) -> Reauth {
+            Reauth::parse(prompt, max_age)
+        }
+
+        fn check(
+            requested: &Reauth,
+            auth_time: Option<u64>,
+            started_at: u64,
+            now: u64,
+        ) -> Result<(), Rejection> {
+            check_auth_time(
+                requested,
+                auth_time.map(UnixMillis),
+                UnixMillis(started_at),
+                UnixMillis(now),
+            )
+        }
+
+        #[test]
+        fn the_skew_is_the_documented_30_seconds() {
+            assert_eq!(AUTH_TIME_SKEW.as_millis() as u64, SKEW_MS);
+        }
+
+        #[test]
+        fn a_login_that_asked_for_nothing_accepts_any_auth_time_or_none() {
+            let nothing = Reauth::default();
+            for at in [None, Some(0), Some(NOW), Some(u64::MAX)] {
+                assert_eq!(check(&nothing, at, STARTED, NOW), Ok(()), "{at:?}");
+            }
+            let consent = ask(Some("consent"), None);
+            assert_eq!(check(&consent, None, STARTED, NOW), Ok(()));
+            let select = ask(Some("select_account"), None);
+            assert_eq!(check(&select, Some(0), STARTED, NOW), Ok(()));
+        }
+
+        #[test]
+        fn max_age_or_prompt_login_without_auth_time_is_refused() {
+            for r in [
+                ask(None, Some("300")),
+                ask(None, Some("0")),
+                ask(Some("login"), None),
+                ask(Some("consent"), Some("300")),
+            ] {
+                assert_eq!(
+                    check(&r, None, STARTED, NOW),
+                    Err(Rejection::AuthTimeMissing),
+                    "{r:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn max_age_allows_exactly_max_age_plus_the_skew() {
+            let r = ask(None, Some("300"));
+            let edge = NOW - 300_000 - SKEW_MS;
+            assert_eq!(check(&r, Some(edge), STARTED, NOW), Ok(()));
+            assert_eq!(
+                check(&r, Some(edge - 1), STARTED, NOW),
+                Err(Rejection::AuthTimeTooOld)
+            );
+            assert_eq!(check(&r, Some(NOW), STARTED, NOW), Ok(()));
+        }
+
+        #[test]
+        fn max_age_counts_from_the_callback_not_from_the_login_start() {
+            let r = ask(None, Some("300"));
+            // 10 minutes into the flow, authenticated at its start.
+            let started = NOW - 600_000;
+            assert_eq!(
+                check(&r, Some(started), started, NOW),
+                Err(Rejection::AuthTimeTooOld)
+            );
+        }
+
+        #[test]
+        fn max_age_zero_allows_only_the_skew() {
+            let r = ask(None, Some("0"));
+            assert_eq!(check(&r, Some(NOW - SKEW_MS), STARTED, NOW), Ok(()));
+            assert_eq!(
+                check(&r, Some(NOW - SKEW_MS - 1), STARTED, NOW),
+                Err(Rejection::AuthTimeTooOld)
+            );
+        }
+
+        #[test]
+        fn prompt_login_allows_an_auth_time_at_most_the_skew_before_the_start() {
+            let r = ask(Some("login"), None);
+            let edge = STARTED - SKEW_MS;
+            assert_eq!(check(&r, Some(edge), STARTED, NOW), Ok(()));
+            assert_eq!(
+                check(&r, Some(edge - 1), STARTED, NOW),
+                Err(Rejection::AuthTimeBeforeLogin)
+            );
+            assert_eq!(check(&r, Some(STARTED), STARTED, NOW), Ok(()));
+            assert_eq!(check(&r, Some(NOW), STARTED, NOW), Ok(()));
+        }
+
+        #[test]
+        fn prompt_login_is_not_a_max_age_check() {
+            // Authenticated after the start; the flow then took an hour.
+            let r = ask(Some("login"), None);
+            let now = STARTED + 3_600_000;
+            assert_eq!(check(&r, Some(STARTED + 1), STARTED, now), Ok(()));
+        }
+
+        #[test]
+        fn both_asked_for_both_must_hold() {
+            let r = ask(Some("login"), Some("300"));
+            let ok = NOW - 1_000;
+            assert_eq!(check(&r, Some(ok), STARTED, NOW), Ok(()));
+            // Fine for max_age, from before the login began.
+            assert_eq!(
+                check(&r, Some(STARTED - SKEW_MS - 1), STARTED, NOW),
+                Err(Rejection::AuthTimeBeforeLogin)
+            );
+            // After the start, but the flow outlived max_age.
+            let late = NOW + 400_000;
+            assert_eq!(
+                check(&r, Some(STARTED + 1), STARTED, late),
+                Err(Rejection::AuthTimeTooOld)
+            );
+        }
+
+        #[test]
+        fn an_auth_time_from_the_future_is_refused_when_it_is_used() {
+            for r in [ask(None, Some("300")), ask(Some("login"), None)] {
+                assert_eq!(check(&r, Some(NOW + SKEW_MS), STARTED, NOW), Ok(()));
+                assert_eq!(
+                    check(&r, Some(NOW + SKEW_MS + 1), STARTED, NOW),
+                    Err(Rejection::AuthTimeInTheFuture)
+                );
+            }
+        }
+
+        #[test]
+        fn nothing_wraps_at_the_ends_of_u64() {
+            let cap = MaxAge::CAP_SECS.to_string();
+            for r in [
+                ask(None, Some(&cap)),
+                ask(Some("login"), Some(&cap)),
+                ask(Some("login"), None),
+            ] {
+                // From the end of time.
+                assert_eq!(
+                    check(&r, Some(u64::MAX), STARTED, NOW),
+                    Err(Rejection::AuthTimeInTheFuture),
+                    "{r:?}"
+                );
+                assert_eq!(
+                    check(&r, Some(u64::MAX - 1), u64::MAX, u64::MAX),
+                    Ok(()),
+                    "{r:?}: the clocks themselves are near the end"
+                );
+                assert_eq!(
+                    check(&r, Some(u64::MAX), u64::MAX, u64::MAX),
+                    Ok(()),
+                    "{r:?}"
+                );
+                // And from the start of it.
+                let far = 2_000_000_000_000;
+                assert!(check(&r, Some(0), far - 5_000, far).is_err(), "{r:?}");
+                assert_eq!(check(&r, Some(0), 0, 0), Ok(()), "{r:?}");
+            }
+            // Clocks earlier than the skew do not underflow.
+            let r = ask(None, Some("0"));
+            assert_eq!(check(&r, Some(0), 0, 10), Ok(()));
+            assert_eq!(check(&r, Some(0), 0, 0), Ok(()));
+        }
+
+        #[test]
+        fn max_age_at_the_cap_still_rejects_a_login_older_than_it() {
+            let cap_ms = u64::from(MaxAge::CAP_SECS) * 1000;
+            let r = ask(None, Some(&MaxAge::CAP_SECS.to_string()));
+            let now = cap_ms * 3;
+            assert_eq!(check(&r, Some(now - cap_ms - SKEW_MS), now, now), Ok(()));
+            assert_eq!(
+                check(&r, Some(now - cap_ms - SKEW_MS - 1), now, now),
+                Err(Rejection::AuthTimeTooOld)
+            );
+        }
+
+        #[test]
+        fn the_reasons_are_log_safe() {
+            for r in [
+                Rejection::AuthTimeMissing,
+                Rejection::AuthTimeInTheFuture,
+                Rejection::AuthTimeBeforeLogin,
+                Rejection::AuthTimeTooOld,
+            ] {
+                assert!(!r.to_string().contains('\n'), "{r}");
+            }
+        }
     }
 }

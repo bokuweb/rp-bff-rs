@@ -10,9 +10,11 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::reauth::Reauth;
+
 /// Milliseconds since the Unix epoch. Expiry is compared against this by the
 /// core, never delegated to the store.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct UnixMillis(pub u64);
 
 impl UnixMillis {
@@ -27,6 +29,11 @@ impl UnixMillis {
     /// say) is far in the future, never wrapped into the past.
     pub fn after(self, ttl: Duration) -> Self {
         Self(self.0.saturating_add(saturating_millis(ttl)))
+    }
+
+    /// Saturates at the epoch, as `after` does at the far end.
+    pub fn before(self, d: Duration) -> Self {
+        Self(self.0.saturating_sub(saturating_millis(d)))
     }
 
     /// True once `now` has reached this instant.
@@ -186,6 +193,15 @@ pub struct PendingLogin {
     pub pkce_verifier: String,
     pub return_to: ReturnTo,
     pub expires_at: UnixMillis,
+    /// What the login asked the OP for, and so what the callback must find in
+    /// the ID token. A login stored by a version without this field (a rolling
+    /// deploy) asked for nothing.
+    #[serde(default)]
+    pub reauth: Reauth,
+    /// When the login began. `prompt=login` needs an `auth_time` after it.
+    /// Absent (the epoch) only in a login that asked for nothing.
+    #[serde(default)]
+    pub started_at: UnixMillis,
 }
 
 impl fmt::Debug for PendingLogin {
@@ -209,6 +225,11 @@ pub struct Session {
     pub access_token: String,
     pub access_token_expires_at: Option<UnixMillis>,
     pub expires_at: UnixMillis,
+    /// When the user last authenticated at the OP (the ID token's
+    /// `auth_time`), if it said. Absent in a session stored by a version
+    /// that did not keep it.
+    #[serde(default)]
+    pub auth_time: Option<UnixMillis>,
 }
 
 impl fmt::Debug for Session {
@@ -292,6 +313,55 @@ mod tests {
         let ttl = Duration::from_secs(18_446_744_073_709_552);
         assert_eq!(UnixMillis(1000).after(ttl), UnixMillis(u64::MAX));
         assert_eq!(UnixMillis(1000).after(Duration::MAX), UnixMillis(u64::MAX));
+    }
+
+    #[test]
+    fn a_login_stored_before_reauth_existed_reads_as_asking_for_nothing() {
+        // What the previous version wrote, byte for byte in shape.
+        let old = r#"{"deployment":{"issuer":"https://op.example","client_id":"c"},
+            "nonce":"n","pkce_verifier":"v","return_to":"/x","expires_at":5}"#;
+        let login: PendingLogin = serde_json::from_str(old).unwrap();
+        assert_eq!(login.reauth, Reauth::default());
+        assert!(!login.reauth.needs_auth_time());
+        assert_eq!(login.started_at, UnixMillis(0));
+    }
+
+    #[test]
+    fn a_session_stored_before_auth_time_was_kept_reads_without_one() {
+        let old = r#"{"deployment":{"issuer":"https://op.example","client_id":"c"},
+            "sub":"u","claims":{},"id_token":"t","access_token":"a",
+            "access_token_expires_at":null,"expires_at":5}"#;
+        let session: Session = serde_json::from_str(old).unwrap();
+        assert_eq!(session.auth_time, None);
+    }
+
+    #[test]
+    fn a_login_keeps_what_it_asked_for_through_its_record() {
+        let login = PendingLogin {
+            deployment: Deployment {
+                issuer: "https://op.example".into(),
+                client_id: "c".into(),
+            },
+            nonce: "n".into(),
+            pkce_verifier: "v".into(),
+            return_to: ReturnTo::root(),
+            expires_at: UnixMillis(9),
+            reauth: Reauth::parse(Some("login"), Some("60")),
+            started_at: UnixMillis(7),
+        };
+        let back: PendingLogin =
+            serde_json::from_str(&serde_json::to_string(&login).unwrap()).unwrap();
+        assert_eq!(back.reauth, login.reauth);
+        assert_eq!(back.started_at, UnixMillis(7));
+    }
+
+    #[test]
+    fn before_saturates_at_the_epoch() {
+        assert_eq!(
+            UnixMillis(1000).before(Duration::from_millis(400)),
+            UnixMillis(600)
+        );
+        assert_eq!(UnixMillis(10).before(Duration::MAX), UnixMillis(0));
     }
 
     #[test]

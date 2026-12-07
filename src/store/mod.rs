@@ -158,6 +158,8 @@ mod tests {
             pkce_verifier: "v".into(),
             return_to: ReturnTo::root(),
             expires_at: UnixMillis::now().after(Duration::from_secs(60)),
+            reauth: Default::default(),
+            started_at: UnixMillis(0),
         }
     }
 
@@ -240,6 +242,7 @@ mod tests {
             access_token: "a".into(),
             access_token_expires_at: None,
             expires_at: UnixMillis::now().after(Duration::from_secs(60)),
+            auth_time: None,
         };
         store.put_session(&id, session).await.unwrap();
         assert_eq!(store.get_session(&id).await.unwrap().unwrap().sub, "u");

@@ -73,6 +73,16 @@ pub enum Signer {
     Unsigned,
 }
 
+/// The `auth_time` claim the fake OP puts in the ID token.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AuthTime {
+    /// No `auth_time` claim.
+    Omit,
+    /// The user authenticated this many seconds before the token was issued.
+    /// Negative: in the future.
+    SecondsAgo(i64),
+}
+
 #[derive(Clone)]
 pub struct Behavior {
     /// What the authorize endpoint puts in the `iss` parameter.
@@ -93,6 +103,8 @@ pub struct Behavior {
     pub access_token_ttl: u64,
     /// The `sub` of the ID token.
     pub sub: String,
+    /// The `auth_time` of the ID token. `claims_patch` can still override it.
+    pub auth_time: AuthTime,
     /// Merged into the discovery document; a `null` removes the key.
     pub discovery_patch: serde_json::Value,
     /// Merged into the ID token's claims; a `null` removes the claim.
@@ -167,6 +179,7 @@ impl FakeOp {
                 id_token_padding: 0,
                 access_token_ttl: 3600,
                 sub: SUB.to_owned(),
+                auth_time: AuthTime::Omit,
                 discovery_patch: json!({}),
                 claims_patch: json!({}),
                 header_patch: json!({}),
@@ -216,6 +229,13 @@ impl FakeOp {
             .last()
             .cloned()
             .unwrap()
+    }
+
+    /// The claims of the last ID token issued.
+    pub fn last_id_token_claims(&self) -> serde_json::Value {
+        let token = self.last_id_token();
+        let payload = token.split('.').nth(1).unwrap();
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap()
     }
 
     pub fn jwks_hits(&self) -> usize {
@@ -404,6 +424,9 @@ async fn token(
         "nonce": behavior.nonce_override.clone().unwrap_or(entry.nonce),
         "email": "user@example.com",
     });
+    if let AuthTime::SecondsAgo(ago) = behavior.auth_time {
+        claims["auth_time"] = (i64::try_from(now).unwrap() - ago).into();
+    }
     if behavior.id_token_padding > 0 {
         // Only the size matters: cookies are not compressed.
         claims["pad"] = "x".repeat(behavior.id_token_padding).into();
@@ -814,6 +837,7 @@ impl Rp {
             .route("/me", get(me))
             .route("/token", get(current_access_token))
             .route("/email", get(email))
+            .route("/auth-time", get(auth_time))
             .merge(bff.router())
             .with_state(state);
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -840,11 +864,25 @@ impl Rp {
         }
     }
 
+    /// `/auth/login` with these query parameters, in this order, as given
+    /// (repeats and all).
+    pub fn login_url_with(&self, params: &[(&str, &str)]) -> String {
+        let q = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(params)
+            .finish();
+        self.url(&format!("/auth/login?{q}"))
+    }
+
     /// `GET /auth/login`, then the browser follows to the OP's authorize
     /// endpoint. Returns the RP's login response and the callback URL the OP
     /// redirected to.
     pub async fn begin(&self, b: &mut Browser, return_to: Option<&str>) -> (Resp, String) {
-        let login = b.get(&self.login_url(return_to)).await;
+        self.begin_at(b, &self.login_url(return_to)).await
+    }
+
+    /// Like `begin`, from this login URL.
+    pub async fn begin_at(&self, b: &mut Browser, login_url: &str) -> (Resp, String) {
+        let login = b.get(login_url).await;
         assert_eq!(login.status, StatusCode::SEE_OTHER, "login: {}", login.body);
         let authorized = b.get(&login.location()).await;
         assert!(
@@ -859,6 +897,12 @@ impl Rp {
     /// The whole login. Returns the callback response.
     pub async fn login(&self, b: &mut Browser, return_to: Option<&str>) -> Resp {
         let (_, callback) = self.begin(b, return_to).await;
+        b.get(&callback).await
+    }
+
+    /// The whole login, from this login URL.
+    pub async fn login_at(&self, b: &mut Browser, login_url: &str) -> Resp {
+        let (_, callback) = self.begin_at(b, login_url).await;
         b.get(&callback).await
     }
 }
@@ -883,6 +927,19 @@ async fn me(State(state): State<AppState>, auth: AuthSession) -> String {
 
 async fn email(auth: AuthSession) -> String {
     auth.claims()["email"].as_str().unwrap_or("none").to_owned()
+}
+
+/// `AuthSession::auth_time` as whole seconds since the epoch, or `none`.
+async fn auth_time(auth: AuthSession) -> String {
+    auth.auth_time().map_or_else(
+        || "none".to_owned(),
+        |t| {
+            t.duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .to_string()
+        },
+    )
 }
 
 async fn current_access_token(auth: AuthSession) -> String {

@@ -1015,3 +1015,267 @@ async fn cookie_mode_login_cookies_do_not_open_under_another_client_id() {
         "the login cookie must be refused before the code is exchanged"
     );
 }
+
+// `prompt` and `max_age` on /auth/login, and the `auth_time` checks of the callback.
+
+/// The authorize request of the only login this RP has seen.
+fn authorize_request(rp: &Rp) -> std::collections::HashMap<String, String> {
+    let mut requests = rp.op.authorize_requests();
+    assert_eq!(requests.len(), 1);
+    requests.remove(0)
+}
+
+both_modes! {
+async fn prompt_and_max_age_reach_the_authorize_request(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    for (prompt, max_age) in [
+        ("consent", "300"),
+        ("select_account", "0"),
+        ("consent", "31536000"),
+    ] {
+        let mut b = Browser::new();
+        let url = rp.login_url_with(&[
+            ("return_to", "/x"),
+            ("prompt", prompt),
+            ("max_age", max_age),
+        ]);
+        let login = b.get(&url).await;
+        assert_eq!(login.status, StatusCode::SEE_OTHER, "{}", login.body);
+        let q = query(&login.location());
+        assert_eq!(q["prompt"], prompt);
+        assert_eq!(q["max_age"], max_age);
+    }
+}
+
+async fn prompt_login_is_sent_with_max_age_zero(mode) {
+    // OIDC Core 3.1.2.1: max_age=0 is equivalent to prompt=login, and an OP
+    // must then return auth_time (Core 2). Some OPs add auth_time only for a
+    // max_age request, so both go out.
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    let login = b
+        .get(&rp.login_url_with(&[("prompt", "login")]))
+        .await;
+    let q = query(&login.location());
+    assert_eq!(q["prompt"], "login");
+    assert_eq!(q["max_age"], "0");
+}
+
+async fn an_explicit_max_age_is_kept_when_prompt_is_not_login(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    let login = b
+        .get(&rp.login_url_with(&[("max_age", "60")]))
+        .await;
+    let q = query(&login.location());
+    assert_eq!(q["max_age"], "60");
+    assert!(!q.contains_key("prompt"));
+}
+
+async fn a_plain_login_sends_neither_prompt_nor_max_age(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    let login = b.get(&rp.login_url(Some("/x"))).await;
+    let q = query(&login.location());
+    assert!(!q.contains_key("prompt") && !q.contains_key("max_age"), "{q:?}");
+}
+
+async fn prompt_and_max_age_outside_the_allowlist_are_dropped(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    for prompt in [
+        "none",
+        "login consent",
+        "login+consent",
+        "login,consent",
+        "Login",
+        "LOGIN",
+        "login ",
+        " login",
+        "",
+        "login\r\nSet-Cookie: x=y",
+        "login&prompt=none",
+        "unknown",
+    ] {
+        let mut b = Browser::new();
+        let login = b
+            .get(&rp.login_url_with(&[("return_to", "/x"), ("prompt", prompt)]))
+            .await;
+        assert_eq!(login.status, StatusCode::SEE_OTHER, "{prompt:?}: {}", login.body);
+        let q = query(&login.location());
+        assert!(!q.contains_key("prompt"), "{prompt:?} was sent: {q:?}");
+        assert!(!q.contains_key("max_age"), "{prompt:?} implied max_age: {q:?}");
+    }
+    for max_age in [
+        "-1",
+        "+5",
+        "5.5",
+        "1e3",
+        "0x10",
+        " 5",
+        "5 ",
+        "",
+        "abc",
+        "31536001",
+        "4294967296",
+        "99999999999999999999999999",
+        "٣",
+        "５",
+    ] {
+        let mut b = Browser::new();
+        let login = b
+            .get(&rp.login_url_with(&[("return_to", "/x"), ("max_age", max_age)]))
+            .await;
+        assert_eq!(login.status, StatusCode::SEE_OTHER, "{max_age:?}: {}", login.body);
+        let q = query(&login.location());
+        assert!(!q.contains_key("max_age"), "{max_age:?} was sent: {q:?}");
+    }
+}
+
+async fn a_repeated_prompt_or_max_age_is_dropped_and_the_rest_of_the_query_kept(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    let url = rp.login_url_with(&[
+        ("return_to", "/kept"),
+        ("prompt", "login"),
+        ("prompt", "consent"),
+        ("max_age", "5"),
+        ("max_age", "6"),
+    ]);
+    let (_, callback) = rp.begin_at(&mut b, &url).await;
+    let q = rp.op.authorize_requests().remove(0);
+    assert!(!q.contains_key("prompt") && !q.contains_key("max_age"), "{q:?}");
+    // Nothing was asked for, so no auth_time is needed.
+    assert_eq!(b.get(&callback).await.location(), "/kept");
+}
+
+async fn dropped_parameters_ask_nothing_of_the_callback(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    let url = rp.login_url_with(&[("prompt", "none"), ("max_age", "-1")]);
+    let callback = rp.login_at(&mut b, &url).await;
+    assert_eq!(callback.status, StatusCode::SEE_OTHER, "{}", callback.body);
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::OK);
+}
+
+async fn a_login_that_asks_for_nothing_needs_no_auth_time(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    let callback = rp.login(&mut b, None).await;
+    assert_eq!(callback.status, StatusCode::SEE_OTHER);
+    let seen = b.get(&rp.url("/auth-time")).await;
+    assert_eq!(seen.body, "none");
+}
+
+async fn an_auth_time_nobody_asked_for_is_kept_for_the_app(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    rp.op.set(|o| o.auth_time = AuthTime::SecondsAgo(120));
+    let mut b = Browser::new();
+    let callback = rp.login(&mut b, None).await;
+    assert_eq!(callback.status, StatusCode::SEE_OTHER);
+    let seen: u64 = b.get(&rp.url("/auth-time")).await.body.parse().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!((115..=125).contains(&(now - seen)), "auth_time is {} s ago", now - seen);
+}
+
+async fn a_fresh_auth_time_satisfies_max_age(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    rp.op.set(|o| o.auth_time = AuthTime::SecondsAgo(10));
+    let mut b = Browser::new();
+    let url = rp.login_url_with(&[("return_to", "/x"), ("max_age", "300")]);
+    let callback = rp.login_at(&mut b, &url).await;
+    assert_eq!(callback.status, StatusCode::SEE_OTHER, "{}", callback.body);
+    assert_eq!(callback.location(), "/x");
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::OK);
+    assert_ne!(b.get(&rp.url("/auth-time")).await.body, "none");
+}
+
+async fn max_age_without_auth_time_is_rejected(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    let url = rp.login_url_with(&[("max_age", "300")]);
+    let callback = rp.login_at(&mut b, &url).await;
+    assert_generic_400(&callback);
+    assert_eq!(rp.op.token_requests().len(), 1, "refused after the exchange");
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
+}
+
+async fn a_login_older_than_max_age_is_rejected(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    rp.op.set(|o| o.auth_time = AuthTime::SecondsAgo(400));
+    let mut b = Browser::new();
+    let url = rp.login_url_with(&[("max_age", "300")]);
+    let callback = rp.login_at(&mut b, &url).await;
+    assert_generic_400(&callback);
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
+}
+
+async fn an_old_auth_time_passes_when_max_age_was_not_asked_for(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    rp.op.set(|o| o.auth_time = AuthTime::SecondsAgo(86_400));
+    let mut b = Browser::new();
+    let callback = rp.login_at(&mut b, &rp.login_url_with(&[("prompt", "consent")])).await;
+    assert_eq!(callback.status, StatusCode::SEE_OTHER);
+}
+
+async fn prompt_login_with_a_fresh_auth_time_is_accepted(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    rp.op.set(|o| o.auth_time = AuthTime::SecondsAgo(0));
+    let mut b = Browser::new();
+    let url = rp.login_url_with(&[("return_to", "/x"), ("prompt", "login")]);
+    let callback = rp.login_at(&mut b, &url).await;
+    assert_eq!(callback.status, StatusCode::SEE_OTHER, "{}", callback.body);
+    assert_eq!(callback.location(), "/x");
+    let q = authorize_request(&rp);
+    assert_eq!(q["prompt"], "login");
+}
+
+async fn prompt_login_without_auth_time_is_rejected(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    let callback = rp.login_at(&mut b, &rp.login_url_with(&[("prompt", "login")])).await;
+    assert_generic_400(&callback);
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
+}
+
+async fn prompt_login_with_an_auth_time_from_before_the_login_began_is_rejected(mode) {
+    // An OP that ignored prompt=login and answered from its SSO session.
+    let rp = Rp::start(Opts::mode(mode)).await;
+    rp.op.set(|o| o.auth_time = AuthTime::SecondsAgo(120));
+    let mut b = Browser::new();
+    let callback = rp.login_at(&mut b, &rp.login_url_with(&[("prompt", "login")])).await;
+    assert_generic_400(&callback);
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
+}
+
+async fn consent_and_select_account_need_no_auth_time(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    for prompt in ["consent", "select_account"] {
+        let mut b = Browser::new();
+        let callback = rp.login_at(&mut b, &rp.login_url_with(&[("prompt", prompt)])).await;
+        assert_eq!(callback.status, StatusCode::SEE_OTHER, "{prompt}: {}", callback.body);
+    }
+}
+}
+
+#[tokio::test]
+async fn cookie_mode_the_login_cookie_fits_with_the_largest_prompt_and_max_age() {
+    let rp = Rp::start(cookie_opts()).await;
+    rp.op.set(|o| o.auth_time = AuthTime::SecondsAgo(0));
+    let return_to = format!("/{}", "\"".repeat(511));
+    let mut b = Browser::new();
+    let url = rp.login_url_with(&[
+        ("return_to", &return_to),
+        ("prompt", "select_account"),
+        ("max_age", "31536000"),
+    ]);
+    let (login, callback) = rp.begin_at(&mut b, &url).await;
+    let (name, _) = login_cookie(&login);
+    let line = login.set_cookie(&name).unwrap();
+    let name_value = line.split(';').next().unwrap();
+    assert!(name_value.len() <= 4096, "{} bytes", name_value.len());
+    let done = b.get(&callback).await;
+    assert_eq!(done.location(), return_to);
+}

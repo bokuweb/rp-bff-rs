@@ -9,8 +9,8 @@
 use std::{sync::Arc, time::Duration};
 
 use rp_bff::{
-    Deployment, LoginKey, MemoryStore, PendingLogin, ReturnTo, Session, SessionId, SessionStore,
-    UnixMillis,
+    Deployment, LoginKey, MemoryStore, PendingLogin, Reauth, ReturnTo, Session, SessionId,
+    SessionStore, UnixMillis,
 };
 
 fn deployment() -> Deployment {
@@ -27,6 +27,8 @@ fn login(nonce: &str) -> PendingLogin {
         pkce_verifier: "verifier".into(),
         return_to: ReturnTo::parse("/back"),
         expires_at: UnixMillis::now().after(Duration::from_secs(60)),
+        reauth: Reauth::parse(Some("login"), Some("300")),
+        started_at: UnixMillis(1_700_000_000_000),
     }
 }
 
@@ -39,6 +41,7 @@ fn session(sub: &str) -> Session {
         access_token: "access".into(),
         access_token_expires_at: Some(UnixMillis::now().after(Duration::from_secs(30))),
         expires_at: UnixMillis::now().after(Duration::from_secs(60)),
+        auth_time: Some(UnixMillis(1_700_000_000_000)),
     }
 }
 
@@ -67,6 +70,7 @@ async fn session_put_get_overwrite_delete(store: &dyn SessionStore) {
     assert_eq!(got.claims["groups"][1], "b");
     assert_eq!(got.id_token, "id");
     assert!(got.access_token_expires_at.is_some());
+    assert_eq!(got.auth_time, Some(UnixMillis(1_700_000_000_000)));
 
     store.put_session(&id, session("second")).await.unwrap();
     assert_eq!(store.get_session(&id).await.unwrap().unwrap().sub, "second");
@@ -94,6 +98,8 @@ async fn take_login_returns_once(store: &dyn SessionStore) {
     let taken = store.take_login(&state).await.unwrap().unwrap();
     assert_eq!(taken.nonce, "n1");
     assert_eq!(taken.return_to.as_str(), "/back");
+    assert_eq!(taken.reauth, Reauth::parse(Some("login"), Some("300")));
+    assert_eq!(taken.started_at, UnixMillis(1_700_000_000_000));
     assert!(store.take_login(&state).await.unwrap().is_none());
 }
 

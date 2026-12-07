@@ -620,6 +620,8 @@ fn debug_output_of_logins_and_sessions_holds_no_secret() {
         pkce_verifier: "VERIFIER-SECRET".into(),
         return_to: ReturnTo::root(),
         expires_at: UnixMillis(0),
+        reauth: Default::default(),
+        started_at: UnixMillis(0),
     };
     let session = Session {
         deployment,
@@ -629,6 +631,7 @@ fn debug_output_of_logins_and_sessions_holds_no_secret() {
         access_token: "ACCESS-TOKEN-SECRET".into(),
         access_token_expires_at: None,
         expires_at: UnixMillis(0),
+        auth_time: None,
     };
     let id = SessionId::generate();
     let state = LoginState::generate();
@@ -1121,6 +1124,137 @@ async fn a_whitespace_prefixed_twin_of_the_login_cookie_finishes_no_login(mode) 
         // The victim's browser has no __Host- cookie at all, only the twin.
         let (status, _, set) = get_with_raw_cookie_header(&callback, &format!("{ws}{name}={value}")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: victim was logged in as the attacker: {set:?}");
+    }
+}
+}
+
+// OIDC Core 1.0: `prompt`, `max_age` and `auth_time`.
+
+/// The login through `login_url`, with the OP issuing `auth_time` as `auth_time`
+/// says, expecting the RP to refuse it after the code exchange.
+async fn auth_time_is_refused(rp: &Rp, login_url: &str, auth_time: AuthTime) {
+    rp.op.set(|o| o.auth_time = auth_time);
+    let exchanged = rp.op.token_requests().len();
+    let mut b = Browser::new();
+    let resp = rp.login_at(&mut b, login_url).await;
+    assert_generic_400(&resp);
+    assert_eq!(
+        rp.op.token_requests().len(),
+        exchanged + 1,
+        "refused after the code exchange, at the ID token"
+    );
+    assert_eq!(session_status(rp, &mut b).await, StatusCode::UNAUTHORIZED);
+}
+
+async fn auth_time_is_accepted(rp: &Rp, login_url: &str, auth_time: AuthTime) {
+    rp.op.set(|o| o.auth_time = auth_time);
+    let mut b = Browser::new();
+    let resp = rp.login_at(&mut b, login_url).await;
+    assert_eq!(resp.status, StatusCode::SEE_OTHER, "{}", resp.body);
+    assert_eq!(session_status(rp, &mut b).await, StatusCode::OK);
+}
+
+both_modes! {
+// OIDC Core 3.1.2.1: prompt=none ends in a `login_required` error response
+// that the callback cannot continue from, so it is not forwarded.
+async fn oidc_core_3_1_2_1_prompt_none_is_never_sent(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    let login = b.get(&rp.login_url_with(&[("prompt", "none")])).await;
+    assert_eq!(login.status, StatusCode::SEE_OTHER);
+    assert!(!query(&login.location()).contains_key("prompt"));
+}
+
+// OIDC Core 3.1.2.1: max_age=0 is equivalent to prompt=login; with it the OP
+// must return auth_time (Core 2), which the check below needs.
+async fn oidc_core_3_1_2_1_prompt_login_goes_out_with_max_age_zero(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    let login = b.get(&rp.login_url_with(&[("prompt", "login")])).await;
+    let q = query(&login.location());
+    assert_eq!((q["prompt"].as_str(), q["max_age"].as_str()), ("login", "0"));
+}
+
+// OIDC Core 2: auth_time is required when max_age was requested, so a token
+// without it cannot show the user authenticated recently enough.
+async fn oidc_core_2_auth_time_is_required_when_max_age_was_requested(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let url = rp.login_url_with(&[("max_age", "300")]);
+    auth_time_is_refused(&rp, &url, AuthTime::Omit).await;
+}
+
+// OIDC Core 3.1.3.7 step 13: the RP checks auth_time against max_age.
+async fn oidc_core_3_1_3_7_13_a_login_older_than_max_age_is_rejected(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let url = rp.login_url_with(&[("max_age", "300")]);
+    auth_time_is_refused(&rp, &url, AuthTime::SecondsAgo(400)).await;
+    auth_time_is_refused(&rp, &url, AuthTime::SecondsAgo(86_400 * 365 * 5)).await;
+    // A few seconds of clock difference between the OP and the RP is fine.
+    auth_time_is_accepted(&rp, &url, AuthTime::SecondsAgo(310)).await;
+    auth_time_is_accepted(&rp, &url, AuthTime::SecondsAgo(0)).await;
+}
+
+// OIDC Core 3.1.2.1 and 3.1.3.7 step 13: after prompt=login the user must
+// have authenticated once the login began. An OP that answered from its SSO
+// session shows an auth_time from before.
+async fn oidc_core_3_1_3_7_13_prompt_login_needs_an_authentication_after_the_login_began(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let url = rp.login_url_with(&[("prompt", "login")]);
+    auth_time_is_refused(&rp, &url, AuthTime::Omit).await;
+    auth_time_is_refused(&rp, &url, AuthTime::SecondsAgo(120)).await;
+    auth_time_is_refused(&rp, &url, AuthTime::SecondsAgo(86_400)).await;
+    auth_time_is_accepted(&rp, &url, AuthTime::SecondsAgo(0)).await;
+    auth_time_is_accepted(&rp, &url, AuthTime::SecondsAgo(5)).await;
+}
+
+// A claim that says the user authenticated in the future proves nothing
+// about freshness, and u64::MAX would otherwise pass every `>=` check.
+async fn an_auth_time_in_the_future_is_rejected_when_the_login_asked_for_one(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    for url in [
+        rp.login_url_with(&[("max_age", "300")]),
+        rp.login_url_with(&[("prompt", "login")]),
+    ] {
+        auth_time_is_refused(&rp, &url, AuthTime::SecondsAgo(-3600)).await;
+    }
+}
+
+// What the login asked for is fixed when it starts. The callback URL is the
+// browser's, so a parameter added to it must not relax the check.
+async fn the_callback_query_cannot_relax_what_the_login_asked_for(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    rp.op.set(|o| o.auth_time = AuthTime::SecondsAgo(400));
+    let mut b = Browser::new();
+    let (_, callback) = rp
+        .begin_at(&mut b, &rp.login_url_with(&[("max_age", "300")]))
+        .await;
+    let relaxed = format!("{callback}&max_age=999999999&prompt=consent");
+    assert_generic_400(&b.get(&relaxed).await);
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
+}
+
+// The requirement is not a login-time-only check: the app asks the session.
+async fn the_session_reports_the_auth_time_the_op_asserted(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    rp.op.set(|o| o.auth_time = AuthTime::SecondsAgo(100));
+    let mut b = Browser::new();
+    assert_eq!(rp.login(&mut b, None).await.status, StatusCode::SEE_OTHER);
+    let seen: u64 = b.get(&rp.url("/auth-time")).await.body.parse().unwrap();
+    let claim = rp.op.last_id_token_claims()["auth_time"].as_u64().unwrap();
+    assert_eq!(seen, claim);
+}
+
+async fn a_malformed_auth_time_is_rejected_whatever_the_login_asked(mode) {
+    for bad in [
+        json!("yesterday"),
+        json!(true),
+        json!([1]),
+        json!({"a": 1}),
+        json!(1e30),
+        json!(-1e30),
+    ] {
+        let rp = Rp::start(Opts::mode(mode)).await;
+        id_token_is_rejected(&rp, |b| b.claims_patch = json!({"auth_time": bad})).await;
     }
 }
 }

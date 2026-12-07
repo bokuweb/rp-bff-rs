@@ -31,7 +31,8 @@ esac
 
 AUTH_METHOD="client_secret_$auth" node op.mjs > op.log 2>&1 & pids=$!
 trap 'kill $pids 2>/dev/null' EXIT
-sleep 1
+# oidc-provider can take several seconds to start; wait for its discovery.
+for _ in $(seq 150); do curl -sf -o /dev/null http://localhost:4000/.well-known/openid-configuration && break; sleep 0.2; done
 start_rp() {
   PORT="$1" REDIRECT_URI="http://localhost:$1/auth/callback" \
     POST_LOGOUT_REDIRECT_URI="http://localhost:$1/" \

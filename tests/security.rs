@@ -1208,10 +1208,13 @@ async fn oidc_core_3_1_3_7_13_prompt_login_needs_an_authentication_after_the_log
 }
 
 // A claim that says the user authenticated in the future proves nothing
-// about freshness, and u64::MAX would otherwise pass every `>=` check.
-async fn an_auth_time_in_the_future_is_rejected_when_the_login_asked_for_one(mode) {
+// about freshness, and u64::MAX would otherwise pass every `>=` check. A
+// plain login refuses it too: the app reads `auth_time` from the session to
+// decide whether a login is recent, and a future one would look brand new.
+async fn an_auth_time_in_the_future_is_rejected_whatever_the_login_asked(mode) {
     let rp = Rp::start(Opts::mode(mode)).await;
     for url in [
+        rp.login_url_with(&[]),
         rp.login_url_with(&[("max_age", "300")]),
         rp.login_url_with(&[("prompt", "login")]),
     ] {

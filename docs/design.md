@@ -58,7 +58,7 @@ In this mode too, the core checks expiry through `expires_at`.
 
 ### Flow
 
-1. `GET /auth/login?return_to=/x`: create `state`, `nonce`, and PKCE. Put a `PendingLogin` in the store (under `Storage::Cookie`, seal it into the login cookie). Set the login cookie for this login and return 303 to the OP's authorize endpoint.
+1. `GET /auth/login?return_to=/x&prompt=login&max_age=300`: `prompt` (`login`, `consent`, `select_account` only) and `max_age` (digits, at most one year) are passed to the OP, and anything else is dropped. `prompt=none` is not passed: its `login_required` error response would end in the callback's generic 400, and silent authentication is not designed yet. `prompt=login` is sent with `max_age=0`. What the login asked for is stored in the `PendingLogin` with its start time, and the callback enforces OIDC Core §2 and §3.1.3.7 step 13 from that record (`auth_time` present and in range, else 400). Then: create `state`, `nonce`, and PKCE. Put a `PendingLogin` in the store (under `Storage::Cookie`, seal it into the login cookie). Set the login cookie for this login and return 303 to the OP's authorize endpoint.
 2. `GET <callback>?code&state&iss`:
    1. Pick the login cookie by the first 8 characters of the query's `state`, and compare the `state` inside it with the query's `state` in constant time. If the cookie is missing or the values differ, return 400.
    2. Take the `PendingLogin` out of the store and delete it, keyed by the SHA-256 of the login cookie's secret. If it is missing or expired, return 400. This rejects reuse. A browser that does not know the secret also stops here, and other browsers' logins are not deleted. Under `Storage::Cookie`, open the login cookie to get the `PendingLogin`, and return 400 if it does not open. There, two things stop reuse: a successful callback deletes the browser's login cookie, and the OP's code works only once.
@@ -88,4 +88,3 @@ A failed callback gets a 400 that does not say why. The reason goes to `tracing`
 ## Open questions
 
 - fraim-auth's `/logout` is designed in the Cognito shape (`client_id` and `logout_uri`). This crate sends the RP-Initiated Logout 1.0 shape, so fraim-auth needs to publish `end_session_endpoint` in discovery and accept that shape too.
-- Whether `/auth/login` should pass `prompt=login` and similar parameters on to the OP.

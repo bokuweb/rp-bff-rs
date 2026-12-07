@@ -144,10 +144,9 @@ impl AuthSession {
     /// browser's, and the callback enforces only what the login that was
     /// started asked for.
     ///
-    /// The time is the OP's word, kept as sent. It is checked against the
-    /// clock only when the login asked for `max_age` or `prompt=login`, so
-    /// compare it with care: an `auth_time` after the present is possible when
-    /// the login asked for neither.
+    /// The time is the OP's word. Every login refuses an `auth_time` more
+    /// than `AUTH_TIME_SKEW` (30 s) after the callback's clock, so it is never
+    /// far in the future.
     pub fn auth_time(&self) -> Option<SystemTime> {
         let millis = self.session.auth_time?.0;
         UNIX_EPOCH.checked_add(Duration::from_millis(millis))

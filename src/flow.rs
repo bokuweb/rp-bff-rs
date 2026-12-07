@@ -132,8 +132,9 @@ pub const AUTH_TIME_SKEW: Duration = Duration::from_secs(30);
 /// OIDC Core 3.1.3.7 step 13: when the login asked for `prompt=login` or a
 /// `max_age`, the ID token must carry an `auth_time` that shows the user
 /// authenticated as asked.
-/// - Both: `auth_time` is present, and not after `now` by more than the skew
-///   (a claim from the future proves nothing about freshness).
+/// - Always: an `auth_time`, if present, is not after `now` by more than the
+///   skew (a claim from the future proves nothing about freshness).
+/// - Either asked for: `auth_time` is present.
 /// - `prompt=login`: `auth_time >= started_at - skew`, the user authenticated
 ///   after this login began.
 /// - `max_age`: `auth_time + max_age >= now - skew`. `now` is the callback's,
@@ -147,13 +148,15 @@ pub fn check_auth_time(
     started_at: UnixMillis,
     now: UnixMillis,
 ) -> Result<(), Rejection> {
+    // Checked for every login: the app reads `auth_time` from the session
+    // to judge how recent a login is, and a future one would look new.
+    if auth_time.is_some_and(|t| t > now.after(AUTH_TIME_SKEW)) {
+        return Err(Rejection::AuthTimeInTheFuture);
+    }
     if !requested.needs_auth_time() {
         return Ok(());
     }
     let auth_time = auth_time.ok_or(Rejection::AuthTimeMissing)?;
-    if auth_time > now.after(AUTH_TIME_SKEW) {
-        return Err(Rejection::AuthTimeInTheFuture);
-    }
     if requested.prompt == Some(Prompt::Login) && auth_time < started_at.before(AUTH_TIME_SKEW) {
         return Err(Rejection::AuthTimeBeforeLogin);
     }
@@ -346,11 +349,15 @@ mod tests {
         }
 
         #[test]
-        fn a_login_that_asked_for_nothing_accepts_any_auth_time_or_none() {
+        fn a_login_that_asked_for_nothing_accepts_any_past_auth_time_or_none() {
             let nothing = Reauth::default();
-            for at in [None, Some(0), Some(NOW), Some(u64::MAX)] {
+            for at in [None, Some(0), Some(NOW), Some(NOW + SKEW_MS)] {
                 assert_eq!(check(&nothing, at, STARTED, NOW), Ok(()), "{at:?}");
             }
+            assert_eq!(
+                check(&nothing, Some(u64::MAX), STARTED, NOW),
+                Err(Rejection::AuthTimeInTheFuture)
+            );
             let consent = ask(Some("consent"), None);
             assert_eq!(check(&consent, None, STARTED, NOW), Ok(()));
             let select = ask(Some("select_account"), None);
@@ -446,8 +453,13 @@ mod tests {
         }
 
         #[test]
-        fn an_auth_time_from_the_future_is_refused_when_it_is_used() {
-            for r in [ask(None, Some("300")), ask(Some("login"), None)] {
+        fn an_auth_time_from_the_future_is_refused_whatever_was_asked() {
+            for r in [
+                ask(None, None),
+                ask(Some("consent"), None),
+                ask(None, Some("300")),
+                ask(Some("login"), None),
+            ] {
                 assert_eq!(check(&r, Some(NOW + SKEW_MS), STARTED, NOW), Ok(()));
                 assert_eq!(
                     check(&r, Some(NOW + SKEW_MS + 1), STARTED, NOW),

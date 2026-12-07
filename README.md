@@ -35,7 +35,7 @@ let app: axum::Router = axum::Router::<Bff>::new()
 
 | route | behavior |
 |---|---|
-| `GET /auth/login?return_to=/path` | 303 to the OP's authorize endpoint. `return_to` accepts only a path on this site of up to 512 bytes. Anything else becomes `/`. |
+| `GET /auth/login?return_to=/path&prompt=login&max_age=300` | 303 to the OP's authorize endpoint. `return_to` accepts only a path on this site of up to 512 bytes. Anything else becomes `/`. `prompt` is forwarded only as `login`, `consent` or `select_account`, and `max_age` only as whole seconds up to one year. Anything else is dropped, each parameter on its own. `prompt=login` is sent with `max_age=0`. If either was forwarded, the callback accepts only an ID token whose `auth_time` meets it (400 otherwise). |
 | `GET <path of redirect_uri>` | Exchanges the code for tokens, creates a new session, and returns 303 to `return_to`. A failure gets a 400 that does not say why. The reason goes to `tracing`. |
 | `POST /auth/logout` | Deletes the session and returns 303 to the OP's `end_session_endpoint` (RP-Initiated Logout 1.0). It accepts only a POST from the app's own origin (`Sec-Fetch-Site: same-origin`, or `Origin` when that header is missing). Anything else gets 403. |
 | `GET /auth/session` | `{"sub": …, "claims": {…}}`. 401 when there is no session. |
@@ -59,6 +59,8 @@ let app = Router::new()
 ```
 
 An app handler that takes `AuthSession` as an argument returns 401 when nobody is logged in. `AuthSession::sub()` and `AuthSession::claims()` give the ID token's `sub` and claims. `AuthSession::access_token()` gives the access token. After the access token expires it returns `None`, and the session stays. No API reads the access token regardless of its expiry.
+
+For a sensitive action, check how recent the login is with `AuthSession::auth_time()` (the ID token's `auth_time`, or `None` if the OP did not send one). When it is `None` or too old, send the browser to `/auth/login?prompt=login&return_to=<this page>`. Check it in the handler itself: the query string belongs to the browser, so the redirect alone proves nothing. The example app's `/sensitive` page does this.
 
 `POST /auth/logout` returns 403 for a request from another origin, sibling subdomains included, and changes neither the session nor any cookie. A call through `fetch` passes with the `Sec-Fetch-Site` and `Origin` headers the browser adds. Routes behind `AuthSession` rely on SameSite=Lax alone for CSRF protection, though. On a route that changes state, also check `Sec-Fetch-Site`, a custom header, or something similar.
 

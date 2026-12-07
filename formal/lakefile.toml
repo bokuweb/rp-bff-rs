@@ -1,0 +1,12 @@
+name = "rpbff"
+version = "0.1.0"
+defaultTargets = ["RpBff"]
+
+# A proof that does not check is an error; a `sorry` is a warning in Lean, so
+# warnings fail the build too. `RpBff/Audit.lean` also pins the axioms each
+# theorem depends on.
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "RpBff"

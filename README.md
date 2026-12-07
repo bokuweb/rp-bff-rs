@@ -114,6 +114,19 @@ Whether you need a database depends on how many processes you run. With one proc
 
 `e2e/run.sh basic` (or `post`) connects the example app to [oidc-provider](https://github.com/panva/node-oidc-provider), an OpenID Certified Node implementation. It runs a login, a protected route, the rejection of a replayed callback, and a logout. It needs Node.
 
+## Property tests and fuzzing
+
+Property tests ([tests/properties.rs](tests/properties.rs)), a stateful model of the login flow ([tests/flow_model.rs](tests/flow_model.rs)) and cargo-fuzz targets ([fuzz/](fuzz/)) check the pure parts of the crate and the login flow. They call `rp_bff::internals` (cargo feature `internals`, off by default and not a stable API) and share the invariants in [tests/invariants/mod.rs](tests/invariants/mod.rs):
+
+- `return_to` always names a path on this site.
+- The `Cookie` header is read the way a browser stores it.
+- A damaged, replayed or foreign sealed cookie never opens.
+- The session chunks always read back what was written.
+- `/auth/login` drops each bad or repeated parameter on its own, and the `auth_time` check matches its rules for every input.
+- A login finishes only in the browser that started it, only once, and only if the OP's `auth_time` satisfies the `prompt=login` or `max_age` it asked for.
+
+`cargo test --features internals` runs the properties and the flow model. `cargo +nightly fuzz run <target>` runs a fuzz target. CI runs each target for 60 seconds.
+
 ## Formal verification
 
 The security-critical pure logic is modelled and proved in Lean 4 ([formal/](formal/)): `ReturnTo::parse` yields only a printable ASCII path on this site, the `Cookie` header reader names the session cookie only in its exact `__Host-` spelling, and a sealed session split over cookies reads back what was written. A design-level model shows that a login yields at most one session when `take_login` is atomic, and that it can yield two when it is not. `tests/lean_model.rs` runs the Rust functions and the models on the same generated inputs and fails on any difference. Run `cd formal && lake build` to check the proofs. [formal/README.md](formal/README.md) says what is and is not covered.

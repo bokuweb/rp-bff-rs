@@ -62,3 +62,20 @@ jobs:
         run: cargo test --features internals --test lean_model -- --nocapture
         env:
           RP_BFF_LEAN_MODEL: ${{ github.workspace }}/formal/.lake/build/bin/rpbff-model
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      # A crash input lands in fuzz/artifacts/<target>/.
+      - name: Fuzz smoke test
+        run: |
+          for t in cookie_header return_to login_ticket open_sealed session_chunks login_query; do
+            cargo fuzz run "$t" -- -max_total_time=60
+          done

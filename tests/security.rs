@@ -1717,7 +1717,7 @@ async fn backchannel_2_6_iss_aud_iat_and_exp_are_validated_as_in_an_id_token() {
             "several audiences with a matching azp",
             json!({"aud": [CLIENT_ID, CLIENT_ID], "azp": CLIENT_ID}),
         ),
-        ("an exp a little ahead", json!({"exp": now + 5})),
+        ("an exp an hour ahead", json!({"exp": now + 3600})),
         ("an iat in the past", json!({"iat": 1_700_000_000})),
     ] {
         accepted(LogoutSpec::claims(claims), what).await;

@@ -632,3 +632,114 @@ pub fn auth_time(
     );
     Ok(())
 }
+
+// ------------------------------------------------------------ logout tokens
+
+pub const LOGOUT_ISSUER: &str = "https://op.example";
+pub const LOGOUT_CLIENT: &str = "client";
+pub const LOGOUT_EVENT: &str = "http://schemas.openid.net/event/backchannel-logout";
+
+/// A Back-Channel Logout token's claims that meet every rule at `now`
+/// (milliseconds): the base that edits start from.
+pub fn logout_base(now: u64) -> Value {
+    let secs = now / 1000;
+    serde_json::json!({
+        "iss": LOGOUT_ISSUER,
+        "aud": LOGOUT_CLIENT,
+        "iat": secs,
+        "exp": secs + 120,
+        "jti": "j",
+        "sub": "user",
+        "sid": "session",
+        "events": { LOGOUT_EVENT: {} },
+    })
+}
+
+/// A JWT NumericDate, as a number of milliseconds: any JSON number that is
+/// not negative (RFC 7519 2).
+fn numeric_date(v: Option<&Value>) -> Option<f64> {
+    v?.as_f64().filter(|secs| *secs >= 0.0).map(|s| s * 1000.0)
+}
+
+/// What Back-Channel Logout 1.0 §2.4 and §2.6 say about a token that has been
+/// signed by the OP, written out again: `Some((kind, value))` when every rule
+/// holds. This crate also refuses an empty `sub` or `sid` and any audience
+/// but its own, as for ID tokens (OIDC Core 3.1.3.7 step 3).
+fn logout_spec(typ: Option<&str>, claims: &Value, now: u64) -> Option<(&'static str, String)> {
+    let claims = claims.as_object()?;
+    let string = |name: &str| claims.get(name).and_then(Value::as_str);
+
+    // `typ`: absent, or a logout token's or a plain JWT's, as a media type.
+    if let Some(typ) = typ {
+        let typ = typ.to_lowercase();
+        let short = typ.strip_prefix("application/").unwrap_or(&typ);
+        if short != "logout+jwt" && short != "jwt" {
+            return None;
+        }
+    }
+    // iss: exactly the issuer.
+    if string("iss") != Some(LOGOUT_ISSUER) {
+        return None;
+    }
+    // aud: this client, and no other. With several values, azp says so.
+    let audiences: Vec<&str> = match claims.get("aud")? {
+        Value::String(one) => vec![one],
+        Value::Array(many) => many.iter().map(|v| v.as_str()).collect::<Option<_>>()?,
+        _ => return None,
+    };
+    if audiences.is_empty() || audiences.iter().any(|a| *a != LOGOUT_CLIENT) {
+        return None;
+    }
+    match claims.get("azp") {
+        None if audiences.len() > 1 => return None,
+        Some(azp) if azp.as_str() != Some(LOGOUT_CLIENT) => return None,
+        _ => {}
+    }
+    // iat and exp: times; exp not reached.
+    numeric_date(claims.get("iat"))?;
+    if numeric_date(claims.get("exp"))? <= now as f64 {
+        return None;
+    }
+    // events: an object with the member, an object.
+    claims
+        .get("events")?
+        .as_object()?
+        .get(LOGOUT_EVENT)?
+        .as_object()?;
+    // nonce: not there at all.
+    if claims.contains_key("nonce") {
+        return None;
+    }
+    // sub and sid: each a non-empty string if there; one at least. A sid wins.
+    let id = |name: &str| match claims.get(name) {
+        None => Some(None),
+        Some(Value::String(s)) if !s.is_empty() => Some(Some(s.clone())),
+        Some(_) => None,
+    };
+    match (id("sid")?, id("sub")?) {
+        (Some(sid), _) => Some(("sid", sid)),
+        (None, Some(sub)) => Some(("sub", sub)),
+        (None, None) => None,
+    }
+}
+
+/// Any `typ` and any claims at all: the rules decide, in both directions. A
+/// token is accepted only if every rule holds, and one that meets them all is
+/// accepted; nothing panics. An accepted token ends the one session its `sid`
+/// names, or, with none, its user's.
+pub fn logout_token(typ: Option<&str>, claims: &Value, now: u64) -> Check {
+    let got = internals::check_logout_token(typ, claims, LOGOUT_ISSUER, LOGOUT_CLIENT, now);
+    let want = logout_spec(typ, claims, now);
+    ensure!(
+        got.as_ref().ok() == want.as_ref(),
+        "typ {typ:?} claims {claims} now {now}: got {got:?}, the rules say {want:?}"
+    );
+    if let Err(why) = &got {
+        // What the RP logs holds nothing the sender chose.
+        ensure!(
+            !why.contains('\n') && !claims.to_string().contains(why.as_str()),
+            "{why:?}"
+        );
+    }
+    Ok(())
+}

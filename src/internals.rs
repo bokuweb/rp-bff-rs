@@ -162,3 +162,22 @@ pub fn check_auth_time(
     )
     .map_err(|r| format!("{r:?}"))
 }
+
+/// The rules a Back-Channel Logout token's header `typ` and claims must meet
+/// (§2.6, after the signature), for `issuer` and `client_id`, at `now`
+/// (milliseconds since the epoch). `Ok` is what the token asks to end,
+/// `("sid", value)` or `("sub", value)`; `Err` is the reason the RP logs.
+pub fn check_logout_token(
+    typ: Option<&str>,
+    claims: &serde_json::Value,
+    issuer: &str,
+    client_id: &str,
+    now: u64,
+) -> Result<(&'static str, String), String> {
+    flow::check_logout_token(typ, claims, issuer, client_id, UnixMillis(now))
+        .map(|target| match target {
+            flow::LogoutTarget::Sid(sid) => ("sid", sid),
+            flow::LogoutTarget::Sub(sub) => ("sub", sub),
+        })
+        .map_err(|why| why.to_string())
+}

@@ -675,3 +675,108 @@ proptest! {
         holds(invariants::auth_time(prompt, max_age.as_deref(), Some(auth_time), started_at, now))?;
     }
 }
+
+// ------------------------------------------------------------ logout tokens
+
+/// Where the clock stands for the logout token tests, in milliseconds.
+const LOGOUT_NOW: u64 = 1_700_000_000_000;
+
+fn logout_typ() -> impl Strategy<Value = Option<String>> {
+    prop_oneof![
+        4 => Just(None),
+        3 => select(vec![
+            "logout+jwt", "LOGOUT+JWT", "application/logout+jwt", "Application/Logout+JWT",
+            "JWT", "jwt", "application/jwt", "at+jwt", "application/at+jwt", "secevent+jwt",
+            "application/application/jwt", " JWT", "JWT ", "",
+        ]).prop_map(|t| Some(t.to_owned())),
+        1 => any::<String>().prop_map(Some),
+    ]
+}
+
+/// A value for one claim: mostly one that is right for some claim, so that
+/// edits land on both sides of a rule.
+fn logout_claim_value() -> impl Strategy<Value = Value> {
+    prop_oneof![
+        3 => select(vec![
+            json!("https://op.example"), json!("https://op.example/"), json!("client"),
+            json!("another-client"), json!(""), json!("user"), json!("session"),
+        ]),
+        2 => select(vec![
+            json!(["client"]), json!(["client", "client"]), json!(["client", "another-client"]),
+            json!([]), json!([1]), json!({"http://schemas.openid.net/event/backchannel-logout": {}}),
+            json!({"http://schemas.openid.net/event/backchannel-logout": null}),
+            json!({"http://schemas.openid.net/event/backchannel-logout": []}),
+            json!({"http://schemas.openid.net/event/backchannel-logout": {"x": 1}}),
+            json!({}), json!({"other": {}}),
+        ]),
+        2 => select(vec![
+            json!(0), json!(-1), json!(1_700_000_000), json!(1_700_000_001),
+            json!(1_699_999_999), json!(1_700_000_000.5), json!(1_700_000_120), json!(1e300),
+            json!(null), json!(true), json!(false),
+        ]),
+        1 => json_value(),
+    ]
+}
+
+fn logout_claim_name() -> impl Strategy<Value = String> {
+    prop_oneof![
+        8 => select(vec![
+            "iss", "aud", "azp", "iat", "exp", "sub", "sid", "events", "nonce", "jti",
+        ]).prop_map(str::to_owned),
+        1 => ".{0,6}",
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 4096, ..config() })]
+
+    // Whatever JSON the signed payload holds.
+    #[test]
+    fn any_json_as_logout_claims_is_judged_by_the_rules(
+        typ in logout_typ(),
+        claims in json_value(),
+        now in any::<u64>(),
+    ) {
+        holds(invariants::logout_token(typ.as_deref(), &claims, now))?;
+    }
+
+    // A token that meets every rule, with a few claims set to something else
+    // or taken out, at a time around its expiry: the edit lands on a rule or
+    // not, and the verdict follows.
+    #[test]
+    fn a_valid_logout_token_edited_in_a_few_places_is_judged_by_the_rules(
+        typ in logout_typ(),
+        edits in vec((logout_claim_name(), proptest::option::of(logout_claim_value())), 0..4),
+        now_offset in prop_oneof![Just(0i64), -1000i64..1000, -200_000i64..200_000],
+    ) {
+        let now = LOGOUT_NOW.saturating_add_signed(now_offset);
+        let mut claims = invariants::logout_base(LOGOUT_NOW);
+        for (name, value) in edits {
+            match value {
+                Some(value) => { claims[name] = value; }
+                None => { claims.as_object_mut().unwrap().remove(&name); }
+            }
+        }
+        holds(invariants::logout_token(typ.as_deref(), &claims, now))?;
+    }
+
+    // The unedited token is accepted: the base the edits start from really
+    // meets every rule, so a refusal above is the edit's doing.
+    #[test]
+    fn the_unedited_logout_token_is_accepted_until_its_expiry(
+        typ in logout_typ(),
+        now_offset in -200_000i64..200_000,
+    ) {
+        let now = LOGOUT_NOW.saturating_add_signed(now_offset);
+        let claims = invariants::logout_base(LOGOUT_NOW);
+        holds(invariants::logout_token(typ.as_deref(), &claims, now))?;
+        let got = internals::check_logout_token(
+            typ.as_deref(), &claims, invariants::LOGOUT_ISSUER, invariants::LOGOUT_CLIENT, now,
+        );
+        let typ_ok = typ.as_deref().is_none_or(|t| {
+            let t = t.to_lowercase();
+            matches!(t.strip_prefix("application/").unwrap_or(&t), "logout+jwt" | "jwt")
+        });
+        prop_assert_eq!(got.is_ok(), typ_ok && now < LOGOUT_NOW + 120_000);
+    }
+}

@@ -414,28 +414,7 @@ impl Bff {
                 else {
                     return Ok(None);
                 };
-                let stored = store
-                    .get_session(&id)
-                    .await?
-                    .filter(|s| s.deployment == self.inner.deployment);
-                let now = UnixMillis::now();
-                let mut live =
-                    flow::live_session(stored.clone(), now, self.inner.config.session_ttl);
-                // A session the OP has ended is a missing one, whatever its
-                // own expiry says. A store that cannot answer fails the
-                // request, never reads as "not ended".
-                if let (Some(session), Some(markers)) = (&live, &self.inner.backchannel_logout)
-                    && self.ended_by_op(markers.as_ref(), session, now).await?
-                {
-                    live = None;
-                }
-                if stored.is_some()
-                    && live.is_none()
-                    && let Err(e) = store.delete_session(&id).await
-                {
-                    warn!(error = %e, "could not delete an expired or ended session");
-                }
-                Ok(live)
+                Ok(self.live_stored_session(store.as_ref(), &id).await?)
             }
             Storage::Cookie(keys) => {
                 let aad = cookie::aad(
@@ -452,6 +431,36 @@ impl Bff {
                 ))
             }
         }
+    }
+
+    /// This deployment's session under `id`, if it has not expired and the OP
+    /// has not ended it. One that has is deleted, and is `None`.
+    async fn live_stored_session(
+        &self,
+        store: &dyn SessionStore,
+        id: &SessionId,
+    ) -> Result<Option<Session>, StoreError> {
+        let stored = store
+            .get_session(id)
+            .await?
+            .filter(|s| s.deployment == self.inner.deployment);
+        let now = UnixMillis::now();
+        let mut live = flow::live_session(stored.clone(), now, self.inner.config.session_ttl);
+        // A session the OP has ended is a missing one, whatever its own
+        // expiry says. A store that cannot answer fails the request, never
+        // reads as "not ended".
+        if let (Some(session), Some(markers)) = (&live, &self.inner.backchannel_logout)
+            && self.ended_by_op(markers.as_ref(), session, now).await?
+        {
+            live = None;
+        }
+        if stored.is_some()
+            && live.is_none()
+            && let Err(e) = store.delete_session(id).await
+        {
+            warn!(error = %e, "could not delete an expired or ended session");
+        }
+        Ok(live)
     }
 
     /// Whether a logout token has ended `session` (Back-Channel Logout §2.7).
@@ -507,8 +516,8 @@ impl Bff {
             logged_out_at: now,
             expires_at: now.after(config.session_ttl),
         };
-        // A token with a sid and a sub writes two markers. If either fails the
-        // OP gets a 500 and sends the token again, which rewrites both.
+        // A token with a sid and a sub writes two markers. If either fails, the
+        // OP gets a 500; a token it sends again rewrites both.
         for key in target.keys(deployment) {
             store
                 .put_logout(&key, marker)
@@ -539,7 +548,6 @@ impl Bff {
             config,
             provider,
             storage,
-            deployment,
             ..
         } = &*self.inner;
         let id_token_hint = match storage {
@@ -548,13 +556,15 @@ impl Bff {
                     .get(cookie::SESSION_COOKIE)
                     .and_then(SessionId::parse);
                 match id {
-                    Some(id) => match store.get_session(&id).await? {
-                        Some(s) if s.deployment == *deployment => {
+                    // Absent, another deployment's, expired or ended by the
+                    // OP: nothing to end here, and no hint for a session the
+                    // OP no longer holds.
+                    Some(id) => match self.live_stored_session(store.as_ref(), &id).await? {
+                        Some(s) => {
                             store.delete_session(&id).await?;
                             Some(s.id_token)
                         }
-                        // Absent, or another deployment's: nothing to end here.
-                        _ => None,
+                        None => None,
                     },
                     None => None,
                 }

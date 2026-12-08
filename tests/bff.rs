@@ -1843,3 +1843,21 @@ async fn backchannel_a_session_stored_before_the_upgrade_is_ended_by_a_token_wit
     assert_eq!(out.status, StatusCode::OK);
     assert!(!alive(&rp, &mut b).await);
 }
+
+#[tokio::test]
+async fn backchannel_logout_of_a_session_the_op_ended_sends_no_id_token_hint() {
+    let rp = Rp::start(Opts::backchannel()).await;
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, Some("sid-1")).await;
+    let out = rp
+        .logout_with(&LogoutSpec::claims(json!({"sid": "sid-1"})))
+        .await;
+    assert_eq!(out.status, StatusCode::OK);
+    let out = b.submit(&rp.url("/auth/logout")).await;
+    assert_eq!(out.status, StatusCode::SEE_OTHER);
+    assert!(
+        !query(&out.location()).contains_key("id_token_hint"),
+        "{}",
+        out.location()
+    );
+}

@@ -125,13 +125,17 @@ fn tls_config(extra_roots: &[CertificateDer<'static>]) -> rustls::ClientConfig {
     for root in extra_roots {
         roots.add(root.clone()).expect("a valid test root");
     }
-    rustls::ClientConfig::builder_with_provider(Arc::new(
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .expect("aws-lc-rs supports the default protocol versions")
     .with_root_certificates(roots)
-    .with_no_client_auth()
+    .with_no_client_auth();
+    // reqwest sets ALPN itself only on a config it builds. Without the `http2`
+    // feature, it asks for HTTP/1.1, so this one does too.
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config
 }
 
 /// The client for every request to the OP. `extra_roots` is for tests.
@@ -364,11 +368,18 @@ mod tests {
     const LEAF: &[u8] = include_bytes!("../tests/fixtures/tls-test-leaf.pem");
     const KEY: &[u8] = include_bytes!("../tests/fixtures/tls-test-leaf-key.pem");
 
+    /// What the server saw of a handshake.
+    struct Handshake {
+        group: rustls::NamedGroup,
+        alpn: Option<Vec<u8>>,
+    }
+
     /// Serves one HTTPS response from a `localhost` server that offers only
-    /// `groups`, and returns the URL and the group the handshake chose.
+    /// `groups` and speaks HTTP/1.1 over ALPN, and returns the URL and what
+    /// the handshake chose.
     async fn serve_once(
         groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
-    ) -> (String, tokio::task::JoinHandle<rustls::NamedGroup>) {
+    ) -> (String, tokio::task::JoinHandle<Handshake>) {
         let provider = CryptoProvider {
             kx_groups: groups,
             ..aws_lc_rs::default_provider()
@@ -377,12 +388,13 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         let key = PrivateKeyDer::from_pem_slice(KEY).unwrap();
-        let server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(certs, key)
             .unwrap();
+        server.alpn_protocols = vec![b"http/1.1".to_vec()];
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!(
@@ -395,19 +407,18 @@ mod tests {
                 .accept(tcp)
                 .await
                 .expect("the TLS handshake failed");
-            let group = tls
-                .get_ref()
-                .1
-                .negotiated_key_exchange_group()
-                .unwrap()
-                .name();
+            let connection = tls.get_ref().1;
+            let handshake = Handshake {
+                group: connection.negotiated_key_exchange_group().unwrap().name(),
+                alpn: connection.alpn_protocol().map(<[u8]>::to_vec),
+            };
             let mut request = [0u8; 1024];
             let _ = tls.read(&mut request).await.unwrap();
             tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .await
                 .unwrap();
             tls.shutdown().await.unwrap();
-            group
+            handshake
         });
         (url, served)
     }
@@ -443,7 +454,10 @@ mod tests {
     async fn the_op_client_completes_a_handshake_with_a_server_that_requires_ml_kem() {
         let (url, served) = serve_once(vec![aws_lc_rs::kx_group::X25519MLKEM768]).await;
         assert_eq!(get(&url).await.expect("the request failed"), "ok");
-        assert_eq!(served.await.unwrap(), rustls::NamedGroup::X25519MLKEM768);
+        assert_eq!(
+            served.await.unwrap().group,
+            rustls::NamedGroup::X25519MLKEM768
+        );
     }
 
     #[tokio::test]
@@ -454,6 +468,19 @@ mod tests {
         ])
         .await;
         assert_eq!(get(&url).await.expect("the request failed"), "ok");
-        assert_eq!(served.await.unwrap(), rustls::NamedGroup::X25519MLKEM768);
+        assert_eq!(
+            served.await.unwrap().group,
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
+
+    #[tokio::test]
+    async fn the_op_client_asks_for_http_1_1_over_alpn_as_before() {
+        let (url, served) = serve_once(vec![aws_lc_rs::kx_group::X25519MLKEM768]).await;
+        assert_eq!(get(&url).await.expect("the request failed"), "ok");
+        assert_eq!(
+            served.await.unwrap().alpn.as_deref(),
+            Some(&b"http/1.1"[..])
+        );
     }
 }

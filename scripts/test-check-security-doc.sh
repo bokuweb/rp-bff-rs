@@ -11,6 +11,9 @@ check() { SECURITY_DOC="$1" scripts/check-security-doc.sh >"$tmp/out" 2>&1; }
 
 check docs/security.md || { cat "$tmp/out"; echo "FAIL: the real doc does not pass" >&2; exit 1; }
 echo "ok   the real doc passes"
+CARGO_TERM_COLOR=always check docs/security.md ||
+  { cat "$tmp/out"; echo "FAIL: the real doc does not pass with CARGO_TERM_COLOR=always (as in CI)" >&2; exit 1; }
+echo "ok   the real doc passes with CARGO_TERM_COLOR=always"
 
 # <description>#<perl substitution, applied to the first citation in a table row>#<text the failure must contain>
 broken=(

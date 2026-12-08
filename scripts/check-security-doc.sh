@@ -2,7 +2,7 @@
 # Checks that the tests docs/security.md cites as evidence exist and run.
 #
 # - A test cited as `src/<path>.rs::<name>` or `tests/<file>.rs::<name>` must
-#   appear in `cargo test -- --list` (for a both_modes test, either
+#   appear in `cargo test --features internals -- --list` (for a both_modes test, either
 #   `<name>::store` or `<name>::cookie` is enough).
 # - A test cited in a `Gap:` row must be #[ignore]. A test cited in any other
 #   row must not be #[ignore].
@@ -23,8 +23,12 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 # Prints `<target>\t<test name>`, one per line. <target> is `src` or `tests/<file>.rs`.
+# `--color never`: with CARGO_TERM_COLOR=always (CI sets it), escape codes sit
+# inside the `Running` lines and nothing below would match. `--features
+# internals` builds the test targets that need it (tests/properties.rs and
+# others), so they can be cited and their #[ignore]s are seen.
 list_tests() {
-  cargo test -- --list "$@" 2>&1 | awk '
+  cargo test --color never --features internals -- --list "$@" 2>&1 | awk '
     /Running unittests src\/lib.rs/ { target = "src"; next }
     /Running tests\// { match($0, /tests\/[a-z_]+\.rs/); target = substr($0, RSTART, RLENGTH); next }
     /Running|Doc-tests/ { target = ""; next }

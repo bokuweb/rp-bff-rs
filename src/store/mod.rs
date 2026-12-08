@@ -37,10 +37,22 @@ pub trait SessionStore: Send + Sync {
 
     async fn delete_session(&self, id: &SessionId) -> Result<(), StoreError>;
 
+    /// Whether this store keeps logout markers: true only when it implements
+    /// `put_logout` and `get_logouts`. Back-Channel Logout needs them, and
+    /// [`Bff::discover`](crate::Bff::discover) refuses to turn it on with a
+    /// store that says false.
+    fn keeps_logout_markers(&self) -> bool {
+        false
+    }
+
     /// Records that the OP ended the sessions `key` names (Back-Channel
     /// Logout). Writing a key again replaces its marker. The marker is kept
-    /// until `expires_at`.
-    async fn put_logout(&self, key: &LogoutKey, marker: LogoutMarker) -> Result<(), StoreError>;
+    /// until `expires_at`. Implement it, with `get_logouts` and
+    /// `keeps_logout_markers`, to use the store with Back-Channel Logout.
+    async fn put_logout(&self, key: &LogoutKey, marker: LogoutMarker) -> Result<(), StoreError> {
+        let _ = (key, marker);
+        Err(no_logout_markers())
+    }
 
     /// The markers for `keys`, one entry per key in the same order, `None` for
     /// a key with no marker. One round trip, however many keys, and it must
@@ -49,7 +61,14 @@ pub trait SessionStore: Send + Sync {
     async fn get_logouts(
         &self,
         keys: &[LogoutKey],
-    ) -> Result<Vec<Option<LogoutMarker>>, StoreError>;
+    ) -> Result<Vec<Option<LogoutMarker>>, StoreError> {
+        let _ = keys;
+        Err(no_logout_markers())
+    }
+}
+
+fn no_logout_markers() -> StoreError {
+    StoreError("this store does not keep logout markers".into())
 }
 
 const SWEEP_MIN: usize = 1024;
@@ -132,6 +151,10 @@ impl MemoryStore {
 
 #[async_trait]
 impl SessionStore for MemoryStore {
+    fn keeps_logout_markers(&self) -> bool {
+        true
+    }
+
     async fn put_login(&self, key: &LoginKey, login: PendingLogin) -> Result<(), StoreError> {
         self.lock()
             .logins

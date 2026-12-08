@@ -18,7 +18,10 @@ pub enum ClientAuth {
     Post,
 }
 
+/// Why a configuration was refused. More reasons may be added in a minor
+/// version.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ConfigError {
     #[error("{field} is not a valid URL: {source}")]
     InvalidUrl {
@@ -37,6 +40,10 @@ pub enum ConfigError {
         "back-channel logout needs a session store: a session sealed in a cookie cannot be ended from the server"
     )]
     BackchannelLogoutNeedsStore,
+    #[error(
+        "back-channel logout needs a session store that keeps logout markers (SessionStore::keeps_logout_markers)"
+    )]
+    BackchannelLogoutNeedsMarkers,
 }
 
 /// Settings of the relying party, checked once at construction.

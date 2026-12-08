@@ -104,7 +104,8 @@ struct Inner {
     origin: String,
     /// Back-Channel Logout, when it is on: the store that holds the markers a
     /// logout token writes and a session read checks. Always the store of
-    /// `storage`; `discover` refuses it with `Storage::Cookie`.
+    /// `storage`; `discover` refuses it with `Storage::Cookie`, and with a
+    /// store that keeps no markers.
     backchannel_logout: Option<Arc<dyn SessionStore>>,
 }
 
@@ -166,7 +167,10 @@ impl Bff {
     ) -> Result<Self, ProviderError> {
         let storage = storage.into();
         let backchannel_logout = match (&storage, config.backchannel_logout) {
-            (Storage::Store(store), true) => Some(store.clone()),
+            (Storage::Store(store), true) if store.keeps_logout_markers() => Some(store.clone()),
+            (Storage::Store(_), true) => {
+                return Err(ConfigError::BackchannelLogoutNeedsMarkers.into());
+            }
             (Storage::Cookie(_), true) => {
                 return Err(ConfigError::BackchannelLogoutNeedsStore.into());
             }

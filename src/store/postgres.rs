@@ -153,6 +153,10 @@ fn decode<T: DeserializeOwned>(row: Option<(String,)>) -> Result<Option<T>, Stor
 
 #[async_trait]
 impl SessionStore for PostgresStore {
+    fn keeps_logout_markers(&self) -> bool {
+        true
+    }
+
     async fn put_login(&self, key: &LoginKey, login: PendingLogin) -> Result<(), StoreError> {
         self.put(LOGIN, key.as_str(), &login, login.expires_at)
             .await

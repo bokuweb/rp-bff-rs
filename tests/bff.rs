@@ -1306,6 +1306,9 @@ struct Markers {
 
 #[async_trait]
 impl SessionStore for Markers {
+    fn keeps_logout_markers(&self) -> bool {
+        self.inner.keeps_logout_markers()
+    }
     async fn put_login(&self, key: &LoginKey, login: PendingLogin) -> Result<(), StoreError> {
         self.inner.put_login(key, login).await
     }

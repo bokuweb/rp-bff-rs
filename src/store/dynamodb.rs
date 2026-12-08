@@ -243,6 +243,10 @@ fn store_error<E: std::error::Error + Send + Sync + 'static>(e: E) -> StoreError
 
 #[async_trait]
 impl SessionStore for DynamoStore {
+    fn keeps_logout_markers(&self) -> bool {
+        true
+    }
+
     async fn put_login(&self, key: &LoginKey, login: PendingLogin) -> Result<(), StoreError> {
         self.put(login_key(key), &login, login.expires_at).await
     }

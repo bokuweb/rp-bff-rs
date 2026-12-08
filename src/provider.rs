@@ -70,7 +70,10 @@ type OpClient = CoreClient<
     openidconnect::EndpointMaybeSet,
 >;
 
+/// Why talking to the OP, or the configuration checked before it, failed.
+/// More reasons may be added in a minor version.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ProviderError {
     #[error("building the HTTP client: {0}")]
     Http(#[source] reqwest::Error),

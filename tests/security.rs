@@ -699,6 +699,9 @@ struct Recording {
 
 #[async_trait]
 impl SessionStore for Recording {
+    fn keeps_logout_markers(&self) -> bool {
+        self.inner.keeps_logout_markers()
+    }
     async fn put_login(&self, key: &LoginKey, login: PendingLogin) -> Result<(), StoreError> {
         self.logins.lock().unwrap().push(login.expires_at);
         self.inner.put_login(key, login).await
@@ -918,6 +921,9 @@ impl Failing {
 
 #[async_trait]
 impl SessionStore for Failing {
+    fn keeps_logout_markers(&self) -> bool {
+        self.inner.keeps_logout_markers()
+    }
     async fn put_login(&self, key: &LoginKey, login: PendingLogin) -> Result<(), StoreError> {
         self.check()?;
         self.inner.put_login(key, login).await

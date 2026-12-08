@@ -8,7 +8,7 @@ This crate makes an axum app an OIDC RP (Relying Party). It works in the BFF (Ba
 - The callback checks that the state matches the login cookie, that the login is used only once, the RFC 9207 `iss`, the ID token signature (RS256), and the ID token's `iss`, `aud`, `exp`, and `nonce`.
 - When the OP rotates its keys, the crate fetches the JWKS once more and checks again.
 
-It was written to use fraim-auth directly as the OP, but it uses only standard OIDC. The design is in [docs/design.md](docs/design.md). The map from each spec requirement to the tests that show it is in [docs/security.md](docs/security.md).
+It was written to use fraim-auth directly as the OP, but it uses only standard OIDC. The design is in [docs/design.md](docs/design.md). The map from each spec requirement to the tests that show it is in [docs/security.md](docs/security.md), which also says where rp-bff stands on post-quantum cryptography (hybrid ML-KEM key exchange on every outbound TLS connection).
 
 ## Usage
 

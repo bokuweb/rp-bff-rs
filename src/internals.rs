@@ -21,6 +21,11 @@ pub const MAX_AGE_CAP_SECS: u32 = MaxAge::CAP_SECS;
 /// How far the OP's clock may be from ours, in milliseconds.
 pub const AUTH_TIME_SKEW_MS: u64 = flow::AUTH_TIME_SKEW.as_millis() as u64;
 
+/// The HTTP client for every request to the OP, for the TLS probe.
+pub fn op_http_client() -> Result<reqwest::Client, reqwest::Error> {
+    crate::provider::http_client(&[])
+}
+
 /// A cookie change: `Some(value)` sets the cookie, `None` removes it.
 pub type Change = (String, Option<String>);
 

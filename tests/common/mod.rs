@@ -554,7 +554,7 @@ pub struct Browser {
 impl Browser {
     pub fn new() -> Self {
         Self {
-            client: reqwest::Client::builder()
+            client: client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap(),
@@ -698,7 +698,7 @@ pub async fn raw_request(
     cookie: &[u8],
     headers: &[(&str, &str)],
 ) -> Resp {
-    let client = reqwest::Client::builder()
+    let client = client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
@@ -1025,4 +1025,17 @@ macro_rules! both_modes {
             }
         }
     )*};
+}
+
+/// A reqwest builder for talking to the test servers. They speak plain http, so
+/// the client needs a TLS config only because reqwest builds one.
+pub fn client_builder() -> reqwest::ClientBuilder {
+    let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    reqwest::Client::builder().use_preconfigured_tls(tls)
 }

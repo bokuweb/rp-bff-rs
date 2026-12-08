@@ -1888,3 +1888,95 @@ async fn backchannel_2_4_a_logout_token_is_not_accepted_as_an_id_token() {
         id_token_is_rejected(&rp, |b| b.claims_patch = patch).await;
     }
 }
+
+/// What `tracing` logs on this thread, kept for a test to read. The tests run
+/// on a current-thread runtime, so the RP's tasks log here too.
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
+}
+
+impl LogBuf {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+fn capture_logs() -> (LogBuf, tracing::subscriber::DefaultGuard) {
+    let logs = LogBuf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .finish();
+    (logs, tracing::subscriber::set_default(subscriber))
+}
+
+#[tokio::test]
+async fn backchannel_2_2_an_op_that_does_not_advertise_support_only_gets_a_warning() {
+    let (logs, _guard) = capture_logs();
+    let advertising = Rp::start(Opts::backchannel()).await;
+    assert!(
+        !logs.text().contains("backchannel_logout_supported"),
+        "{}",
+        logs.text()
+    );
+
+    let op = FakeOp::start(ClientAuth::Basic, true).await;
+    op.set(|b| b.discovery_patch = json!({"backchannel_logout_supported": null}));
+    let silent = Rp::start_on(op, Opts::backchannel()).await;
+    assert!(
+        logs.text().contains("backchannel_logout_supported"),
+        "no warning in {:?}",
+        logs.text()
+    );
+    // Both serve the route.
+    for rp in [&advertising, &silent] {
+        let out = rp.logout_with(&LogoutSpec::default()).await;
+        assert_eq!(out.status, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn backchannel_2_6_the_reason_for_a_refusal_goes_to_the_log_and_nothing_the_sender_chose() {
+    let (logs, _guard) = capture_logs();
+    let rp = Rp::start(Opts::backchannel()).await;
+    let out = rp
+        .logout_with(&LogoutSpec::claims(json!({"exp": 1_000_000_000})))
+        .await;
+    assert_eq!(out.status, StatusCode::BAD_REQUEST);
+    assert!(
+        logs.text().contains("the token has expired"),
+        "{}",
+        logs.text()
+    );
+    assert!(!out.body.contains("expired"), "{}", out.body);
+
+    // A `typ` and an `iss` that try to start a log line of their own.
+    let evil = "x\n2026-12-01 INFO forged line";
+    let out = rp
+        .logout_with(&LogoutSpec {
+            claims: json!({"iss": evil}),
+            header: json!({"typ": evil}),
+            ..LogoutSpec::default()
+        })
+        .await;
+    assert_eq!(out.status, StatusCode::BAD_REQUEST);
+    let logged = logs.text();
+    assert!(logged.contains("back-channel logout refused"), "{logged}");
+    assert!(!logged.contains("forged line"), "{logged}");
+}

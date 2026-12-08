@@ -1,91 +1,90 @@
-# 設計
+# Design
 
-## 目的
+## Purpose
 
-fraim-auth（OIDC の OP）を、アプリが下流の Cognito pool を挟まずに直接使うための RP 側の部品です（fraim-auth の spike-results.md「決めること」の案 B）。アプリの Rust バックエンド（axum）に組み込み、BFF（Backend for Frontend）として振る舞います。
+This crate is the RP-side component that lets an app use fraim-auth (an OIDC OP) directly, with no downstream Cognito pool in between. It is option B under "Decisions to make" in fraim-auth's spike-results.md. You embed it in the app's Rust backend (axum), where it acts as a BFF (Backend for Frontend).
 
-- 既定では、ブラウザに token を渡さない。ブラウザが持つのは `__Host-` の Cookie に入ったセッション ID だけで、token はサーバー側の store に置く
-- DB を持ちたくない小さなアプリ向けに、セッションを暗号化して Cookie に入れる形（`Storage::Cookie`）も選べる。2 つの違いは [sessions.md](sessions.md) にある
-- authorization code フローだけを使い、`nonce` と PKCE（S256）を必ず付ける
-- authorization response の `iss`（RFC 9207）を確かめる
+- By default, the browser never gets a token. The browser holds only a session ID in a `__Host-` cookie, and the tokens stay in a server-side store.
+- For a small app that does not want a database, you can instead encrypt the session into cookies (`Storage::Cookie`). [sessions.md](sessions.md) compares the two.
+- Login uses only the authorization code flow and always sends `nonce` and PKCE (S256).
+- The crate checks the `iss` in the authorization response (RFC 9207).
 
-fraim-auth 専用の処理は入れず、標準の OIDC で書きます。そのため、ほかの OP（Entra ID など）にもつなげます。
+The crate has no fraim-auth-specific code and uses only standard OIDC. It can therefore connect to other OPs too, such as Entra ID.
 
-## 形
+## Structure
 
 ```
-Bff（Clone。Arc の中身を共有）
- ├─ Config            … 起動時に検証済みの設定
- ├─ Provider          … discovery の結果と JWKS。鍵が見つからないときだけ JWKS を取り直す
- ├─ Storage           … PendingLogin と Session の置き場所。Store(dyn SessionStore。MemoryStore を同梱) か Cookie(CookieKeys)
- └─ router()          … GET /auth/login、GET <redirect_uri のパス>、POST /auth/logout、GET /auth/session
-AuthSession           … アプリのハンドラが使う extractor。セッションが無ければ 401
+Bff (Clone. Clones share the contents of an Arc.)
+ ├─ Config            … settings, validated at startup
+ ├─ Provider          … the discovery result and the JWKS. Fetches the JWKS again only when a key is missing.
+ ├─ Storage           … where PendingLogin and Session live. Store(dyn SessionStore; MemoryStore is bundled) or Cookie(CookieKeys)
+ └─ router()          … GET /auth/login, GET <path of redirect_uri>, POST /auth/logout, GET /auth/session
+AuthSession           … the extractor for app handlers. 401 when there is no session.
 ```
 
-コアのフローの判断（state の照合、`iss` の照合、期限）は axum に依存しない関数に置き、axum の層は Cookie とリダイレクトの組み立てだけをします。
+The decisions of the core flow (matching the state, matching `iss`, expiry) live in functions that do not depend on axum. The axum layer only builds cookies and redirects.
 
-### データ
+### Data
 
-下の表は `Storage::Store`（既定）の場合です。`Storage::Cookie` では、store に置くものを暗号化して Cookie に入れます（下の「`Storage::Cookie` のとき」）。
+The table below describes `Storage::Store`, the default. With `Storage::Cookie`, what would go in the store is encrypted into cookies instead (see "With `Storage::Cookie`" below).
 
-| 型 | 中身 | 置き場所と寿命 |
+| type | contents | where it lives and for how long |
 |---|---|---|
-| `PendingLogin` | `deployment`（issuer と client_id）、`nonce`、`pkce_verifier`、`return_to`、`expires_at` | store に、login Cookie の secret の SHA-256（`LoginKey`）をキーにして置く。既定 10 分。callback で取り出すと同時に消す（1 回限り） |
-| `Session` | `deployment`（issuer と client_id）、`sub`、ID token の claims、ID token の生の文字列（ログアウトの `id_token_hint` 用）、access token とその期限、`expires_at` | store に `SessionId` をキーにして置く。既定 8 時間 |
-| `SessionId` | 32 バイトの乱数を base64url にしたもの | Cookie `__Host-bff-session` |
-| login Cookie | `<state>.<secret>.<expires_at>`。secret は 32 バイトの乱数で、URL に出ない。callback の URL（code、state、iss）が漏れても、secret を持たないブラウザは store の `PendingLogin` を引けず、PKCE の verifier を使えない | Cookie `__Host-bff-login-<state の先頭 8 文字>`。ログインごとに 1 つ作り、`Max-Age` は `login_ttl`（途中で放置されたものは期限で消える）。ログインを始めたブラウザと callback を結び付ける（login CSRF 対策）。1 つのブラウザで複数のログインを同時に進めても、同時に始めても、互いを上書きしない。ただし、ログインを始めるときに残すのは新しいものを含めて 3 つまでで、期限の早いものから消す（どのページからでも `/auth/login` へ送れるので、上限が無いと Cookie ヘッダーがプロキシに断られる大きさまで育つ）。古さは値の `expires_at`（`Storage::Cookie` では封じた `expires_at`）で決め、同じなら送ってきた順で決める。読めない login Cookie と、中の `state` が名前と合わない login Cookie は数に入れずに消す。同時に始めたログインはどれも同じ Cookie を見るので、それぞれが自分の Cookie を足し、次のログインまで 3 つを超えうる。これは受け入れている（同時に始められるのは同じオリジンのスクリプトだけで、それは自分で Cookie を置ける。docs/security.md の §6.1 の行） |
-| `ReturnTo` | ログイン後に戻るパス。`/` で始まり、`//` や `/\` で始まらない、512 バイトまでのものだけ。JSON にすると `"` と `\` は 2 倍になるが、それでも `Storage::Cookie` の login Cookie は 4096 バイトに収まる | `PendingLogin` の中 |
+| `PendingLogin` | `deployment` (issuer and client_id), `nonce`, `pkce_verifier`, `return_to`, `expires_at` | In the store, keyed by the SHA-256 of the login cookie's secret (`LoginKey`). 10 minutes by default. The callback takes it out and deletes it in the same step, so it works once. |
+| `Session` | `deployment` (issuer and client_id), `sub`, the ID token claims, the raw ID token string (for the logout `id_token_hint`), the access token and its expiry, `expires_at` | In the store, keyed by `SessionId`. 8 hours by default. |
+| `SessionId` | 32 random bytes, base64url-encoded | The `__Host-bff-session` cookie |
+| login cookie | `<state>.<secret>.<expires_at>`. The secret is 32 random bytes and never appears in a URL. If the callback URL (code, state, iss) leaks, a browser without the secret cannot look up the `PendingLogin` in the store and cannot use the PKCE verifier. | The `__Host-bff-login-<first 8 characters of the state>` cookie. Each login creates one, with `Max-Age` set to `login_ttl`, so an abandoned one expires. It ties the callback to the browser that started the login (login CSRF protection). Several logins in one browser, even ones started at the same moment, do not overwrite each other. Starting a login keeps at most 3 login cookies, the new one included, and drops the ones that expire first. Any page can send the browser to `/auth/login`, so with no cap the `Cookie` header would grow until a proxy rejects it. Age comes from the `expires_at` in the value (the sealed `expires_at` under `Storage::Cookie`), and ties go by the order the browser sent them. A login cookie that cannot be read, or whose `state` does not match its name, does not count toward the cap and is deleted. Logins started at the same moment all see the same cookies, and each adds its own, so the count can exceed 3 until the next login. This is accepted: only a script on the same origin can start logins at the same moment, and that script can set cookies itself. See the §6.1 row in docs/security.md. |
+| `ReturnTo` | The path to return to after login. Only a path that starts with `/`, does not start with `//` or `/\`, and is at most 512 bytes. JSON doubles `"` and `\`, but even then the `Storage::Cookie` login cookie fits in 4096 bytes. | Inside `PendingLogin` |
 
-1 つの store を、issuer か client_id が違う複数の RP で共有してもかまいません。コアは、`deployment` が自分のものでない `PendingLogin` と `Session` を無いものとして扱い（callback は 400、保護された route は 401）、消しません。取り出してしまった `PendingLogin` は store に戻します。ログアウトや、ログインで前のセッションを置き換えるときも、自分のものでないセッションは消しません。同じホストの別のポートで動く RP には、ブラウザが同じ Cookie を送るので、これが無いと別の client の access token を渡してしまいます。
+Several RPs with different issuers or client_ids can share one store. The core treats a `PendingLogin` or `Session` whose `deployment` is not its own as missing (the callback returns 400, a protected route returns 401) and does not delete it. If it has already taken such a `PendingLogin` out, it puts it back into the store. Logout, and a login that replaces an earlier session, also leave other RPs' sessions alone. The browser sends the same cookies to an RP on another port of the same host, so without this the crate would hand out another client's access token.
 
-期限は store の TTL に頼らず、コアが `expires_at` で確かめます。DynamoDB の TTL の削除は遅れるためで、store の TTL は掃除のためだけに使います。
+The core checks expiry through `expires_at` and does not rely on the store's TTL. DynamoDB deletes expired items late, so the store's TTL is only for cleanup.
 
-Cookie はどれも `Path=/; Secure; HttpOnly; SameSite=Lax` です。
+Every cookie is `Path=/; Secure; HttpOnly; SameSite=Lax`.
 
-リクエストの Cookie は、名前を送られたとおりに読み、percent-decode しません。`__%48ost-bff-session` のような名前は、ブラウザから見ると `__Host-` で始まらないので、別のサブドメインや http の応答からでも置けます。これを `__Host-bff-session` として読むと、セッション固定や login CSRF になり、本物の Cookie を上書きもできてしまいます。
+The crate reads request cookie names exactly as sent and does not percent-decode them. To the browser, a name like `__%48ost-bff-session` does not start with `__Host-`, so another subdomain or a plain-http response can set it. Reading it as `__Host-bff-session` would allow session fixation and login CSRF, and would let it override the real cookie.
 
-### `Storage::Cookie` のとき
+### With `Storage::Cookie`
 
-store を使わず、store に置くはずのものを AES-256-GCM で暗号化して Cookie に入れます。乱数の nonce を毎回作り、AAD に Cookie の名前、issuer、client_id を入れるので、別の名前の Cookie や、同じ鍵を使う別の環境の Cookie を持ってきても開けません。選び方と注意は [sessions.md](sessions.md) にあります。
+The crate uses no store. It encrypts what would go in the store with AES-256-GCM and puts it in cookies. Each encryption uses a new random nonce. The AAD holds the cookie name, the issuer, and the client_id, so a cookie under another name, or a cookie from another environment that uses the same key, does not open. [sessions.md](sessions.md) covers how to choose and what to watch for.
 
-| 何 | Cookie |
+| what | cookie |
 |---|---|
-| `{state, PendingLogin}` | login Cookie（名前は同じ）。AAD には login Cookie の名前を入れる。callback で開き、`state` を query と定数時間で比べ、`expires_at` を確かめてから、その Cookie を消す。store は使わない |
-| `Session` | `__Host-bff-sess.0`、`.1`、…。`<n>.` を先頭に付けた暗号化の値を 3800 バイトずつに分ける（最大 4 個）。書くときは、ブラウザが持っている古い上位の chunk を消す。読むときは `.0` の `n` 個だけを結合し、欠けていれば拒む。それより上の chunk は無視する。AAD は chunk の番号を除いた `__Host-bff-sess` に issuer と client_id を足したもの |
-| ログアウト | 開いたセッションの ID token を `id_token_hint` にし、ブラウザが送ってきた chunk を全部消す |
+| `{state, PendingLogin}` | The login cookie (same name). The AAD holds the login cookie's name. The callback opens it, compares its `state` with the query in constant time, checks `expires_at`, and then deletes that cookie. No store is used. |
+| `Session` | `__Host-bff-sess.0`, `.1`, and so on. The encrypted value, prefixed with `<n>.`, is split into 3800-byte pieces (at most 4 cookies). A write deletes higher-numbered chunks that the browser still holds from before. A read joins only the `n` chunks named in `.0` and rejects the session if one is missing. It ignores chunks above those. The AAD is `__Host-bff-sess` without the chunk number, plus the issuer and the client_id. |
+| logout | Uses the ID token of the opened session as `id_token_hint`, and deletes every chunk the browser sent. |
 
-期限は、この形でもコアが `expires_at` で確かめます。
+In this mode too, the core checks expiry through `expires_at`.
 
-### 流れ
+### Flow
 
-1. `GET /auth/login?return_to=/x`：`state`、`nonce`、PKCE を作り、`PendingLogin` を store に置き（`Storage::Cookie` では login Cookie に封じ）、そのログインの login Cookie を付けて OP の authorize へ 303 で送る
-2. `GET <callback>?code&state&iss`：
-   1. query の `state` の先頭 8 文字から login Cookie を選び、その中の `state` と query の `state` を定数時間で比べる。無い・違うなら 400
-   2. login Cookie の secret の SHA-256 をキーに、`PendingLogin` を store から取り出して消す。無い・期限切れなら 400（使い回しの拒否。secret を知らないブラウザもここで止まり、ほかのブラウザのログインは消えない）。`Storage::Cookie` では、login Cookie を開いて `PendingLogin` を取り出す。開けなければ 400。使い回しは、成功した callback でブラウザの login Cookie が消えることと、OP の code が 1 回限りであることで止める
-   3. `error` が来ていたら 400
-   4. `iss` があれば issuer と完全一致を求める。無い場合、discovery が `authorization_response_iss_parameter_supported: true` を出していれば 400
-   5. code を `code_verifier` 付きで token endpoint に交換する（client の認証は `client_secret_basic` か `client_secret_post`）
-   6. ID token の署名（RS256）、`iss`、`aud`、`exp`、`nonce` を確かめる。署名の鍵が JWKS に無いときは、JWKS を 1 回だけ取り直して確かめ直す（OP の鍵の更新に追従するため）
-   7. 新しい `SessionId` でセッションを作る（セッション固定の対策）。前のセッションの Cookie があれば、そのセッションは消す。そのログインの login Cookie だけを消し（ほかのログインの Cookie は残す）、`return_to` へ 303
-3. `POST /auth/logout`：`Sec-Fetch-Site: same-origin` か、それが無ければアプリ自身の `Origin`（`redirect_uri` のオリジン）が付いていなければ 403 で、何も変えない。付いていれば、セッションを消して Cookie を消す。discovery に `end_session_endpoint` があれば、`id_token_hint`、`client_id`、`post_logout_redirect_uri` を付けてそこへ 303（RP-Initiated Logout 1.0）。無ければ `post_logout_redirect_uri` か `/` へ 303。GET にしないのは、`<img>` などで勝手にログアウトさせないため
-4. `GET /auth/session`：`{"sub": …, "claims": {…}}` を返す。無ければ 401。`Cache-Control: no-store`
+1. `GET /auth/login?return_to=/x&prompt=login&max_age=300`: `prompt` (`login`, `consent`, `select_account` only) and `max_age` (digits, at most one year) are passed to the OP, and anything else is dropped. `prompt=none` is not passed: its `login_required` error response would end in the callback's generic 400, and silent authentication is not designed yet. `prompt=login` is sent with `max_age=0`. What the login asked for is stored in the `PendingLogin` with its start time, and the callback enforces OIDC Core §2 and §3.1.3.7 step 13 from that record (`auth_time` present and in range, else 400). Then: create `state`, `nonce`, and PKCE. Put a `PendingLogin` in the store (under `Storage::Cookie`, seal it into the login cookie). Set the login cookie for this login and return 303 to the OP's authorize endpoint.
+2. `GET <callback>?code&state&iss`:
+   1. Pick the login cookie by the first 8 characters of the query's `state`, and compare the `state` inside it with the query's `state` in constant time. If the cookie is missing or the values differ, return 400.
+   2. Take the `PendingLogin` out of the store and delete it, keyed by the SHA-256 of the login cookie's secret. If it is missing or expired, return 400. This rejects reuse. A browser that does not know the secret also stops here, and other browsers' logins are not deleted. Under `Storage::Cookie`, open the login cookie to get the `PendingLogin`, and return 400 if it does not open. There, two things stop reuse: a successful callback deletes the browser's login cookie, and the OP's code works only once.
+   3. If an `error` came back, return 400.
+   4. If `iss` is present, require it to equal the issuer exactly. If it is missing and discovery advertises `authorization_response_iss_parameter_supported: true`, return 400.
+   5. Exchange the code at the token endpoint with the `code_verifier`. Client authentication is `client_secret_basic` or `client_secret_post`.
+   6. Check the ID token's signature (RS256), `iss`, `aud`, `exp`, and `nonce`. If the signing key is not in the JWKS, fetch the JWKS once more and check again, to follow the OP's key rotation.
+   7. Create the session under a new `SessionId` (session fixation protection). If a cookie for an earlier session came in, delete that session. Delete only this login's login cookie, keep the cookies of other logins, and return 303 to `return_to`.
+3. `POST /auth/logout`: without `Sec-Fetch-Site: same-origin`, or, when that header is missing, without the app's own `Origin` (the origin of `redirect_uri`), return 403 and change nothing. Otherwise delete the session and its cookies. If discovery has an `end_session_endpoint`, return 303 to it with `id_token_hint`, `client_id`, and `post_logout_redirect_uri` (RP-Initiated Logout 1.0). If it does not, return 303 to `post_logout_redirect_uri`, or to `/`. Logout is not a GET so that an `<img>` or similar cannot log a user out.
+4. `GET /auth/session`: return `{"sub": …, "claims": {…}}`, or 401 when there is no session. `Cache-Control: no-store`.
 
-callback で失敗したときの応答は、理由を区別しない 400 にします。理由は `tracing` で残します。
+A failed callback gets a 400 that does not say why. The reason goes to `tracing`.
 
-### CSRF についての注意
+### Notes on CSRF
 
-- `POST /auth/logout` は、ほかのオリジンからなら 403 にします。別サイトからの POST は SameSite=Lax の Cookie を運びませんが、同じサイトの別のオリジン（兄弟のサブドメイン）からの POST は運ぶので、SameSite だけではログアウトを強いられます。`Sec-Fetch-Site: same-origin` を求め、それを送らないブラウザでは `Origin` がアプリ自身のものであることを求めます。アプリの logout のフォームは、ふつうの `<form method="post" action="/auth/logout">` で通ります
-- `AuthSession` の後ろにあるアプリの route は、CSRF 対策を SameSite=Lax だけに頼っています。状態を変える route では、`Sec-Fetch-Site` やカスタムヘッダーなども確かめてください
+- `POST /auth/logout` returns 403 for a request from another origin. A cross-site POST does not carry SameSite=Lax cookies, but a POST from another origin on the same site (a sibling subdomain) does, so SameSite alone would let that origin force a logout. The crate requires `Sec-Fetch-Site: same-origin`, and for browsers that do not send that header, it requires the app's own `Origin`. A plain `<form method="post" action="/auth/logout">` in the app passes.
+- App routes behind `AuthSession` rely on SameSite=Lax alone for CSRF protection. On a route that changes state, also check `Sec-Fetch-Site`, a custom header, or something similar.
 
-## 入れないもの（v1）
+## Out of scope (v1)
 
-| 入れない | 理由 |
+| left out | why |
 |---|---|
-| refresh token による更新 | fraim-auth は今のところ下流に refresh token を出す設計ではない。セッションが切れたら入り直す（OP 側のセッションが残っていれば画面は出ない）。セッションは access token より長く残ることがあるので、`AuthSession::access_token()` は期限を過ぎた token を返さない（`None`）。`AuthSession` は `sub()`、`claims()`、`access_token()` だけを出し、`Session` そのものは渡さないので、期限を過ぎた token を読む口はほかに無い。token が要る handler は、そのとき `/auth/login` へ送り直す |
-| API へのプロキシ | アプリのバックエンド自身が BFF なので、ハンドラが `AuthSession` から直接 token を使えばよい |
-| implicit / hybrid、`client_secret_jwt` など | fraim-auth が出さない |
+| renewal with a refresh token | fraim-auth is not currently designed to issue refresh tokens downstream. When the session ends, the user logs in again. If the OP's session is still alive, no login screen appears. A session can outlive its access token, so `AuthSession::access_token()` does not return an expired token (it returns `None`). `AuthSession` exposes only `sub()`, `claims()`, and `access_token()`, and never hands out the `Session` itself, so there is no other way to read an expired token. A handler that needs a token sends the user to `/auth/login` again at that point. |
+| a proxy to APIs | The app's own backend is the BFF, so a handler can use the token from `AuthSession` directly. |
+| implicit and hybrid flows, `client_secret_jwt`, and similar | fraim-auth does not offer them. |
 
-## 決めていないこと
+## Open questions
 
-- fraim-auth の `/logout` は Cognito の形（`client_id` と `logout_uri`）で設計されている。この crate は RP-Initiated Logout 1.0 の形で送るので、fraim-auth が `end_session_endpoint` を discovery に出し、その形も受けるようにそろえる必要がある
-- `prompt=login` などを `/auth/login` から OP へ渡すか
+- fraim-auth's `/logout` is designed in the Cognito shape (`client_id` and `logout_uri`). This crate sends the RP-Initiated Logout 1.0 shape, so fraim-auth needs to publish `end_session_endpoint` in discovery and accept that shape too.

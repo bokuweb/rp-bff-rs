@@ -1,203 +1,207 @@
-# セキュリティ要件の追跡
+# Security requirements trace
 
-rp-bff が従う仕様の要件を 1 つずつ挙げ、どう満たしているか（ファイルと行）と、それを示すテストを並べます。「コードを読む限り満たしている」で済ませた行はありません。テストが無かった要件には、`tests/security.rs` にテストを足しました。
+This document lists, one by one, the requirements of the specs that rp-bff follows. For each one it gives how rp-bff meets it (file and line) and the tests that show it. No row stops at "the code looks right". Where a requirement had no test, a test was added to `tests/security.rs`.
 
-表の読み方：
+How to read the tables:
 
-- 証拠の列はテストの名前です。both_modes で書いたテスト（`tests/bff.rs::happy_path` など）は、`::store` と `::cookie` の両方を指します
-- `N/A:` は、BFF の形の RP のライブラリには当てはまらない要件です（OP や RS の要件、使っていない機能、配置の要件）
-- `未対応:` は、当てはまるが設計で入れていない要件です。API が無いのでテストも書けません
-- 「設計で受け入れた制限」は、要件を一部だけ満たし、残りを理由を付けて受け入れた行です。テストは受け入れた振る舞いを示します
-- **未達** は、テストを書いたが落ちる要件です。テストは `#[ignore = "finding: …"]` で既定の `cargo test` から外してあり、`cargo test --test security -- --ignored` で落ちるのを見られます
+- The evidence column holds test names. A test written with both_modes (such as `tests/bff.rs::happy_path`) stands for both `::store` and `::cookie`.
+- `N/A:` marks a requirement that does not apply to a BFF-style RP library (an OP or RS requirement, a feature the crate does not use, or a deployment requirement).
+- `Not supported:` marks a requirement that applies but that the design leaves out. There is no API for it, so there is no test either.
+- `Accepted limit:` marks a row that meets the requirement in part and accepts the rest, with the reason. Its tests show the accepted behavior.
+- `Gap:` marks a requirement whose test exists but fails. The test is kept out of the default `cargo test` with `#[ignore = "finding: …"]`, and `cargo test --test security -- --ignored` shows it fail.
 
-`scripts/check-security-doc.sh` が、引いたテストが実在すること、未達の行のテストだけが `#[ignore]` であること、`#[ignore]` のテストがどれも未達の行に載っていることを確かめます。
+`scripts/check-security-doc.sh` checks that every cited test exists, that only the tests in `Gap:` rows are `#[ignore]`, and that every `#[ignore]` test appears in a `Gap:` row.
 
-読んだ版：RFC 9700、RFC 9207、RFC 7636、RFC 8725、OpenID Connect Core 1.0（errata set 2 を含む）、OpenID Connect Discovery 1.0、OpenID Connect RP-Initiated Logout 1.0、draft-ietf-oauth-browser-based-apps-27、draft-ietf-httpbis-rfc6265bis-22、OWASP ASVS 4.0.3。
+Versions read: RFC 9700, RFC 9207, RFC 7636, RFC 8725, OpenID Connect Core 1.0 (incorporating errata set 2), OpenID Connect Discovery 1.0, OpenID Connect RP-Initiated Logout 1.0, draft-ietf-oauth-browser-based-apps-27, draft-ietf-httpbis-rfc6265bis-22, OWASP ASVS 4.0.3.
 
-## 未達のまとめ
+## Summary of gaps
 
-今は未達の要件はありません。`cargo test --test security -- --ignored` で回るテストもありません。
+There are no gaps now. No test runs under `cargo test --test security -- --ignored`.
 
-## OAuth 2.0 Security BCP（RFC 9700）
+## OAuth 2.0 Security BCP (RFC 9700)
 
-| 要件 | rp-bff での満たし方 | 証拠 |
+| Requirement | How rp-bff meets it | Evidence |
 |---|---|---|
-| §2.1 MUST：redirection endpoint での CSRF を防ぐ | query の `state` の先頭 8 文字を名前に持つ login Cookie を選び、中の `state` と query の `state` を定数時間で比べる（src/flow.rs:63）。無い・違うなら 400。PKCE と nonce も毎回付ける | `tests/bff.rs::state_in_query_must_match_login_cookie`、`tests/bff.rs::callback_without_login_cookie_is_rejected`、`src/flow.rs::the_login_cookie_must_hold_the_querys_state` |
-| §2.1、§4.1.3、§4.11.1 MUST NOT：client が open redirector にならない | `return_to` はサイト内のパスだけ（src/session.rs:133）で、store から読み直すときも確かめる。ASCII でないバイトは percent-encode し、`Location` に置けない値を残さない。ログアウトの行き先は設定と discovery だけで決まる（src/lib.rs:435） | `tests/bff.rs::return_to_outside_the_site_falls_back_to_root`、`tests/security.rs::no_return_to_ends_a_login_in_an_error_or_off_site`、`tests/security.rs::a_return_to_outside_ascii_is_kept_percent_encoded`、`src/session.rs::return_to_percent_encodes_bytes_outside_ascii`、`src/session.rs::the_512_byte_cap_applies_to_the_encoded_form`、`src/session.rs::return_to_accepts_only_local_paths`、`src/session.rs::return_to_is_revalidated_when_read_from_a_store`、`tests/security.rs::the_logout_target_cannot_be_steered_by_the_request` |
-| §2.1 REQUIRED、SHOULD：複数の AS を使う client は mix-up を防ぐ（RFC 9207 の `iss`） | 1 つの `Bff` は 1 つの issuer だけを持つ。それでも `iss` は確かめる（RFC 9207 の表） | `tests/bff.rs::iss_mismatch_is_rejected`、`tests/bff.rs::store_mode_a_session_is_not_accepted_or_deleted_under_another_issuer` |
-| §2.1 MUST（AS）：redirect URI の完全一致、資格情報を転送しない | N/A: AS の要件 | |
-| §2.1.1 MUST：code の injection を PKCE か nonce で防ぐ | ログインごとに S256 の PKCE と nonce を作り、`PendingLogin` に入れる（src/provider.rs:191、src/lib.rs:181） | `tests/security.rs::an_injected_code_fails_the_pkce_check`、`tests/bff.rs::id_token_with_wrong_nonce_is_rejected` |
-| §2.1.1 RECOMMENDED：confidential client も PKCE を使う | 常に `code_challenge_method=S256` | `tests/bff.rs::happy_path` |
-| §2.1.1 MUST：PKCE の challenge と nonce は取引ごとに作り、client とブラウザに結び付ける | 取引ごとに作り、`PendingLogin` に入れる。store：キーは login Cookie にだけある secret の SHA-256 で、URL の `state` からは引けない（src/lib.rs:256）。cookie：そのログインの login Cookie に封じる。どちらも、callback の URL だけを持つ別のブラウザは verifier を使えない | `tests/security.rs::each_login_uses_a_fresh_state_nonce_and_pkce_verifier`、`tests/security.rs::an_injected_code_fails_the_pkce_check`、`tests/security.rs::an_intercepted_callback_url_is_not_redeemed_by_another_browser`、`src/cookie.rs::a_login_ticket_round_trips_and_needs_every_part` |
-| §2.1.1 SHOULD：verifier を漏らさない方式（S256）を使う | S256 だけ。discovery が `plain` しか出していなくても S256 で送る | `tests/bff.rs::happy_path`、`tests/security.rs::discovery_offering_only_plain_pkce_does_not_downgrade` |
-| §2.1.1、§4.8.2 MUST（AS）：PKCE を強制し、downgrade を防ぐ | N/A: AS の要件 | |
-| §2.1.2 SHOULD NOT、§4.1.3 SHOULD：implicit を使わず code だけを使う | `response_type=code` だけ（src/provider.rs:197） | `tests/bff.rs::happy_path` |
-| §2.2、§2.3、§4.9、§4.10 SHOULD（AS と RS）：sender-constrained で audience を絞った access token | N/A: AS と RS の要件。rp-bff は access token を作らず、受け取ってアプリに渡すだけ | |
-| §2.2.2、§4.14 MUST：refresh token を守る | N/A: refresh token を使わない（docs/design.md「入れないもの」） | |
-| §2.4 MUST NOT：resource owner password credentials grant を使わない | token request は `authorization_code` の grant だけ（src/provider.rs:211） | `tests/bff.rs::happy_path` |
-| §2.5 RECOMMENDED：非対称鍵での client 認証（mTLS、`private_key_jwt`） | 未対応: `client_secret_basic` と `client_secret_post` だけ。fraim-auth がそれ以外を出さないため（docs/design.md「入れないもの」） | |
-| §2.6 RECOMMENDED：AS のメタデータで client を設定する | discovery（src/provider.rs:122）で endpoint、JWKS、`iss` への対応を読む | `tests/bff.rs::happy_path`、`tests/bff.rs::missing_iss_is_rejected_when_the_op_advertises_support` |
-| §2.6 MUST NOT：authorization response を暗号化していない通信で送らせない | `redirect_uri` は https だけ（loopback の http を除く。src/config.rs:143） | `tests/security.rs::config_requires_https_except_for_loopback` |
-| §2.6、§4.17 MUST：postMessage などでブラウザの中で応答を受け渡すときの確認 | N/A: ブラウザの中で応答を受け渡さない | |
-| §4.2.4 SHOULD NOT：callback のページに第三者の資源やリンクを置かない | callback の応答は本文の無い 303 で、文書を読み込まない | `tests/security.rs::login_callback_and_logout_responses_are_bare_and_not_cached` |
-| §4.2.4 SHOULD：redirection endpoint で使った state を無効にする | store：`take_login` で読んで消す（src/lib.rs:257。どの store も不可分）。cookie：成功した callback で login Cookie を消し、同じ code の使い回しは OP が止める（docs/sessions.md） | `tests/bff.rs::replaying_a_callback_is_rejected`、`tests/bff.rs::cookie_mode_a_callback_cannot_be_replayed_once_the_login_cookie_is_gone`、`tests/store_conformance.rs::memory_store_conforms`、`src/store/mod.rs::take_login_returns_it_once` |
-| §4.3.2 MUST NOT：access token を URL の query に入れない | access token はサーバー側（または封じた Cookie）にだけ置く。Location に出る token は、RP-Initiated Logout の `id_token_hint` だけ | `tests/security.rs::tokens_and_session_ids_never_appear_in_a_url` |
-| §4.4.2、§4.4.2.1 MUST：送った先の issuer を覚え、受け取った `iss` と比べる | issuer は `Bff` ごとに 1 つで、`PendingLogin` と `Session` の `deployment` にも入れる（src/lib.rs:181）。store を共有する別の issuer の記録は無いものとして扱う | `tests/bff.rs::iss_mismatch_is_rejected`、`tests/bff.rs::store_mode_a_session_is_not_accepted_or_deleted_under_another_issuer` |
-| §4.4.2.2 MUST：issuer ごとに redirect URI を分ける | N/A: `iss` で比べる対策（§4.4.2.1）を取る。1 つの `Bff` は 1 つの issuer | |
-| §4.5.3.2 MUST：token endpoint から来た ID token の nonce を確かめ、確かめ終わるまでどの token も使わない | nonce を含む ID token の検証が通ってから `Session` を作る（src/lib.rs:286） | `tests/bff.rs::id_token_with_wrong_nonce_is_rejected`、`tests/security.rs::an_id_token_without_a_nonce_is_rejected` |
-| §4.7.1 MUST：AS の PKCE への対応を確かめずに、PKCE だけを CSRF 対策にしない | PKCE に頼らず、`state` と login Cookie の照合を常に行う | `tests/bff.rs::state_in_query_must_match_login_cookie` |
-| §4.7.1 MUST：state にアプリのデータを入れるなら、改ざんを防ぐ | `state` は乱数だけ。`return_to` は store か、AES-GCM で封じた login Cookie に置く | `tests/bff.rs::happy_path`、`tests/bff.rs::cookie_mode_login_cookies_do_not_open_under_another_client_id`、`src/cookie.rs::any_flipped_byte_fails_to_open` |
-| §4.12、§4.15、§4.16（AS）：307 を使わない、client に claims を左右させない、clickjacking を防ぐ | N/A: AS の要件 | |
-| §4.13 MUST：reverse proxy がセキュリティに関わるヘッダーを整える | N/A: 配置の要件。rp-bff は `Host` や `X-Forwarded-*` を読まず、`redirect_uri` は設定の値を使う | |
+| §2.1 MUST: prevent CSRF at the redirection endpoint | Picks the login cookie named after the first 8 characters of the query's `state`, and compares the `state` inside it with the query's `state` in constant time (src/flow.rs:63). 400 if the cookie is missing or the values differ. PKCE and nonce are also sent every time. | `tests/bff.rs::state_in_query_must_match_login_cookie`, `tests/bff.rs::callback_without_login_cookie_is_rejected`, `src/flow.rs::the_login_cookie_must_hold_the_querys_state` |
+| §2.1, §4.1.3, §4.11.1 MUST NOT: the client must not become an open redirector | `return_to` is only a path on this site (src/session.rs:133), and it is checked again when read back from the store. Bytes outside ASCII are percent-encoded, so no value that cannot go in `Location` remains. The logout target depends only on the config and discovery (src/lib.rs:435). | `tests/bff.rs::return_to_outside_the_site_falls_back_to_root`, `tests/security.rs::no_return_to_ends_a_login_in_an_error_or_off_site`, `tests/security.rs::a_return_to_outside_ascii_is_kept_percent_encoded`, `src/session.rs::return_to_percent_encodes_bytes_outside_ascii`, `src/session.rs::the_512_byte_cap_applies_to_the_encoded_form`, `src/session.rs::return_to_accepts_only_local_paths`, `src/session.rs::return_to_is_revalidated_when_read_from_a_store`, `tests/security.rs::the_logout_target_cannot_be_steered_by_the_request` |
+| §2.1 REQUIRED, SHOULD: a client that uses several ASes prevents mix-up (RFC 9207 `iss`) | One `Bff` has one issuer. It still checks `iss` (see the RFC 9207 table). | `tests/bff.rs::iss_mismatch_is_rejected`, `tests/bff.rs::store_mode_a_session_is_not_accepted_or_deleted_under_another_issuer` |
+| §2.1 MUST (AS): exact redirect URI matching, no forwarding of credentials | N/A: an AS requirement | |
+| §2.1.1 MUST: prevent code injection with PKCE or nonce | Each login creates an S256 PKCE and a nonce and stores them in `PendingLogin` (src/provider.rs:191, src/lib.rs:181). | `tests/security.rs::an_injected_code_fails_the_pkce_check`, `tests/bff.rs::id_token_with_wrong_nonce_is_rejected` |
+| §2.1.1 RECOMMENDED: confidential clients also use PKCE | Always `code_challenge_method=S256` | `tests/bff.rs::happy_path` |
+| §2.1.1 MUST: create the PKCE challenge and the nonce per transaction and bind them to the client and the browser | Created per transaction and stored in `PendingLogin`. Store mode: the key is the SHA-256 of a secret that exists only in the login cookie, so the URL's `state` cannot look it up (src/lib.rs:256). Cookie mode: sealed in that login's login cookie. In both modes, another browser that holds only the callback URL cannot use the verifier. | `tests/security.rs::each_login_uses_a_fresh_state_nonce_and_pkce_verifier`, `tests/security.rs::an_injected_code_fails_the_pkce_check`, `tests/security.rs::an_intercepted_callback_url_is_not_redeemed_by_another_browser`, `src/cookie.rs::a_login_ticket_round_trips_and_needs_every_part` |
+| §2.1.1 SHOULD: use a method that does not leak the verifier (S256) | S256 only. Sends S256 even when discovery offers only `plain`. | `tests/bff.rs::happy_path`, `tests/security.rs::discovery_offering_only_plain_pkce_does_not_downgrade` |
+| §2.1.1, §4.8.2 MUST (AS): enforce PKCE and prevent downgrade | N/A: an AS requirement | |
+| §2.1.2 SHOULD NOT, §4.1.3 SHOULD: do not use implicit, use only code | `response_type=code` only (src/provider.rs:197) | `tests/bff.rs::happy_path` |
+| §2.2, §2.3, §4.9, §4.10 SHOULD (AS and RS): sender-constrained, audience-restricted access tokens | N/A: AS and RS requirements. rp-bff does not create access tokens. It only receives them and hands them to the app. | |
+| §2.2.2, §4.14 MUST: protect refresh tokens | N/A: refresh tokens are not used ([docs/design.md, "Out of scope (v1)"](design.md#out-of-scope-v1)) | |
+| §2.4 MUST NOT: do not use the resource owner password credentials grant | The token request uses only the `authorization_code` grant (src/provider.rs:211). | `tests/bff.rs::happy_path` |
+| §2.5 RECOMMENDED: client authentication with asymmetric keys (mTLS, `private_key_jwt`) | Not supported: `client_secret_basic` and `client_secret_post` only, because fraim-auth offers nothing else ([docs/design.md, "Out of scope (v1)"](design.md#out-of-scope-v1)). | |
+| §2.6 RECOMMENDED: configure the client from AS metadata | Discovery (src/provider.rs:122) reads the endpoints, the JWKS, and `iss` support. | `tests/bff.rs::happy_path`, `tests/bff.rs::missing_iss_is_rejected_when_the_op_advertises_support` |
+| §2.6 MUST NOT: do not let the authorization response travel over an unencrypted connection | `redirect_uri` is https only, except loopback http (src/config.rs:143). | `tests/security.rs::config_requires_https_except_for_loopback` |
+| §2.6, §4.17 MUST: checks when passing the response inside the browser, such as with postMessage | N/A: the response is not passed around inside the browser | |
+| §4.2.4 SHOULD NOT: no third-party resources or links on the callback page | The callback response is a 303 with no body and loads no document. | `tests/security.rs::login_callback_and_logout_responses_are_bare_and_not_cached` |
+| §4.2.4 SHOULD: invalidate the state used at the redirection endpoint | Store mode: `take_login` reads and deletes (src/lib.rs:257, atomic in every store). Cookie mode: a successful callback deletes the login cookie, and the OP stops reuse of the same code (docs/sessions.md). | `tests/bff.rs::replaying_a_callback_is_rejected`, `tests/bff.rs::cookie_mode_a_callback_cannot_be_replayed_once_the_login_cookie_is_gone`, `tests/store_conformance.rs::memory_store_conforms`, `src/store/mod.rs::take_login_returns_it_once` |
+| §4.3.2 MUST NOT: do not put access tokens in a URL query | Access tokens live only on the server (or in a sealed cookie). The only token that appears in a `Location` is the RP-Initiated Logout `id_token_hint`. | `tests/security.rs::tokens_and_session_ids_never_appear_in_a_url` |
+| §4.4.2, §4.4.2.1 MUST: remember which issuer the request went to and compare it with the received `iss` | Each `Bff` has one issuer, also recorded in the `deployment` of `PendingLogin` and `Session` (src/lib.rs:181). Records of another issuer that shares the store are treated as missing. | `tests/bff.rs::iss_mismatch_is_rejected`, `tests/bff.rs::store_mode_a_session_is_not_accepted_or_deleted_under_another_issuer` |
+| §4.4.2.2 MUST: use a separate redirect URI per issuer | N/A: the crate takes the `iss` comparison countermeasure (§4.4.2.1) instead. One `Bff` has one issuer. | |
+| §4.5.3.2 MUST: check the nonce of an ID token from the token endpoint, and use no token until that check passes | `Session` is created only after ID token validation, nonce included, passes (src/lib.rs:286). | `tests/bff.rs::id_token_with_wrong_nonce_is_rejected`, `tests/security.rs::an_id_token_without_a_nonce_is_rejected` |
+| §4.7.1 MUST: do not use PKCE as the only CSRF protection without checking that the AS supports PKCE | Does not rely on PKCE. Always matches `state` against the login cookie. | `tests/bff.rs::state_in_query_must_match_login_cookie` |
+| §4.7.1 MUST: if the state carries app data, protect it from tampering | `state` is random only. `return_to` lives in the store or in a login cookie sealed with AES-GCM. | `tests/bff.rs::happy_path`, `tests/bff.rs::cookie_mode_login_cookies_do_not_open_under_another_client_id`, `src/cookie.rs::any_flipped_byte_fails_to_open` |
+| §4.12, §4.15, §4.16 (AS): no 307, do not let the client influence claims, prevent clickjacking | N/A: AS requirements | |
+| §4.13 MUST: a reverse proxy sanitizes security-relevant headers | N/A: a deployment requirement. rp-bff does not read `Host` or `X-Forwarded-*`, and `redirect_uri` comes from the config. | |
 
-## Authorization Server Issuer Identification（RFC 9207）
+## Authorization Server Issuer Identification (RFC 9207)
 
-| 要件 | rp-bff での満たし方 | 証拠 |
+| Requirement | How rp-bff meets it | Evidence |
 |---|---|---|
-| §2.4 MUST：`iss` があれば取り出し、form-urldecode して、送った先の issuer と単純な文字列比較をする | src/flow.rs:99。query は axum が decode し、`==` で比べる（末尾の `/` も区別する）。偽の OP は `iss` を percent-encode して送る | `tests/bff.rs::happy_path`、`tests/bff.rs::iss_mismatch_is_rejected`、`src/flow.rs::iss_is_compared_exactly` |
-| §2.4 MUST：一致しなければ応答を拒み、code を交換しない | 400。token request の前に拒む（src/lib.rs:280） | `tests/bff.rs::iss_mismatch_is_rejected` |
-| §2.4 MUST NOT：error の応答が送った先の AS から来たと決めつけない | error の応答は理由を区別しない 400 にし、ほかには何もしない（src/flow.rs:96） | `tests/bff.rs::error_from_the_op_is_rejected`、`src/flow.rs::an_op_error_wins_over_everything_else` |
-| §2.4 MUST：メタデータを使うなら、その `issuer` と比べる | discovery の `issuer`（設定の issuer と一致を確かめたもの）と比べる | `tests/security.rs::discovery_naming_another_issuer_is_refused`、`tests/bff.rs::iss_mismatch_is_rejected` |
-| §2.4 MUST：対応を出している AS からの、`iss` の無い応答を拒む | `authorization_response_iss_parameter_supported: true` なら `iss` を必須にする（src/flow.rs:102） | `tests/bff.rs::missing_iss_is_rejected_when_the_op_advertises_support` |
-| §2.4 SHOULD、MAY：対応を出していない AS が `iss` を送ってきたら捨てる。`iss` の無い応答は local policy で決める | `iss` が無ければ受ける。あれば一致を求め、一致すれば受ける。SHOULD とは違うが、§2.4 が local policy に任せる範囲の選択（対応を出さずに `iss` を送る OP があるため） | `tests/bff.rs::missing_iss_is_accepted_when_the_op_does_not_advertise_support`、`tests/security.rs::an_iss_from_an_op_that_does_not_advertise_support_must_still_match` |
-| §2.4 MUST：対応する AS としない AS を混ぜて使う client は、AS ごとに対応を覚える | N/A: 1 つの `Bff` は 1 つの AS | |
-| §2.4 MUST：authorization endpoint から ID token を受けるなら、`iss` と ID token の `iss` を一致させる | N/A: code フローだけで、ID token は token endpoint から受ける | |
-| §2、§2.3（AS）：`iss` を必ず送り、メタデータの `issuer` と一致させる | N/A: AS の要件 | |
+| §2.4 MUST: if `iss` is present, extract it, form-urldecode it, and compare it with the issuer the request went to by simple string comparison | src/flow.rs:99. axum decodes the query, and the values are compared with `==` (a trailing `/` counts). The fake OP sends `iss` percent-encoded. | `tests/bff.rs::happy_path`, `tests/bff.rs::iss_mismatch_is_rejected`, `src/flow.rs::iss_is_compared_exactly` |
+| §2.4 MUST: on a mismatch, reject the response and do not exchange the code | 400, rejected before the token request (src/lib.rs:280) | `tests/bff.rs::iss_mismatch_is_rejected` |
+| §2.4 MUST NOT: do not assume an error response came from the AS the request went to | An error response gets a 400 that does not say why, and nothing else happens (src/flow.rs:96). | `tests/bff.rs::error_from_the_op_is_rejected`, `src/flow.rs::an_op_error_wins_over_everything_else` |
+| §2.4 MUST: when using metadata, compare with its `issuer` | Compares with the discovery `issuer`, which was checked to equal the configured issuer. | `tests/security.rs::discovery_naming_another_issuer_is_refused`, `tests/bff.rs::iss_mismatch_is_rejected` |
+| §2.4 MUST: reject a response without `iss` from an AS that advertises support | Requires `iss` when `authorization_response_iss_parameter_supported: true` (src/flow.rs:102). | `tests/bff.rs::missing_iss_is_rejected_when_the_op_advertises_support` |
+| §2.4 SHOULD, MAY: discard an `iss` sent by an AS that does not advertise support. A response without `iss` is up to local policy. | Accepts the response when `iss` is missing. When `iss` is present, requires a match and accepts on a match. This differs from the SHOULD, but it is a choice within what §2.4 leaves to local policy (some OPs send `iss` without advertising support). | `tests/bff.rs::missing_iss_is_accepted_when_the_op_does_not_advertise_support`, `tests/security.rs::an_iss_from_an_op_that_does_not_advertise_support_must_still_match` |
+| §2.4 MUST: a client that uses ASes with and without support remembers the support per AS | N/A: one `Bff` has one AS | |
+| §2.4 MUST: when receiving an ID token from the authorization endpoint, make `iss` match the ID token's `iss` | N/A: code flow only. The ID token comes from the token endpoint. | |
+| §2, §2.3 (AS): always send `iss`, and make it match the metadata `issuer` | N/A: an AS requirement | |
 
-## PKCE（RFC 7636）
+## PKCE (RFC 7636)
 
-| 要件 | rp-bff での満たし方 | 証拠 |
+| Requirement | How rp-bff meets it | Evidence |
 |---|---|---|
-| §4.1、§7.1：verifier はリクエストごとに作り、43〜128 文字の unreserved 文字で、32 バイト（256 ビット）の乱数がよい | `PkceCodeChallenge::new_random_sha256`（src/provider.rs:192）が 32 バイトの乱数を base64url にする。テストは長さ、文字、毎回違うことを確かめる（乱数の質はテストで示せない） | `tests/security.rs::each_login_uses_a_fresh_state_nonce_and_pkce_verifier` |
-| §4.2 MUST、§7.2 SHOULD NOT：S256 が使えるなら S256 を使い、plain を使わない | S256 だけ | `tests/bff.rs::happy_path`、`tests/security.rs::discovery_offering_only_plain_pkce_does_not_downgrade` |
-| §4.2：challenge は BASE64URL(SHA256(verifier)) | 偽の OP が、受け取った verifier から challenge を計算し直して一致を確かめる | `tests/bff.rs::happy_path`、`tests/security.rs::each_login_uses_a_fresh_state_nonce_and_pkce_verifier` |
-| §4.3 REQUIRED、§4.5 REQUIRED：authorize に `code_challenge`、token request に `code_verifier` を付ける | src/provider.rs:201、src/provider.rs:216 | `tests/security.rs::each_login_uses_a_fresh_state_nonce_and_pkce_verifier` |
-| §7.2 MUST NOT：S256 を断られても plain に落とさない | 作り直さない。token endpoint の失敗はそのまま 400 | `tests/security.rs::a_token_endpoint_error_is_rejected`、`tests/security.rs::discovery_offering_only_plain_pkce_does_not_downgrade` |
-| §4.4〜§4.6（AS）：challenge と code の結び付け、verifier の確認 | N/A: AS の要件 | |
+| §4.1, §7.1: create the verifier per request, 43 to 128 unreserved characters, preferably 32 random bytes (256 bits) | `PkceCodeChallenge::new_random_sha256` (src/provider.rs:192) base64url-encodes 32 random bytes. The test checks the length, the characters, and that the value differs each time (a test cannot show the quality of the randomness). | `tests/security.rs::each_login_uses_a_fresh_state_nonce_and_pkce_verifier` |
+| §4.2 MUST, §7.2 SHOULD NOT: use S256 when it is available, and do not use plain | S256 only | `tests/bff.rs::happy_path`, `tests/security.rs::discovery_offering_only_plain_pkce_does_not_downgrade` |
+| §4.2: the challenge is BASE64URL(SHA256(verifier)) | The fake OP recomputes the challenge from the verifier it receives and checks that they match. | `tests/bff.rs::happy_path`, `tests/security.rs::each_login_uses_a_fresh_state_nonce_and_pkce_verifier` |
+| §4.3 REQUIRED, §4.5 REQUIRED: send `code_challenge` to authorize and `code_verifier` in the token request | src/provider.rs:201, src/provider.rs:216 | `tests/security.rs::each_login_uses_a_fresh_state_nonce_and_pkce_verifier` |
+| §7.2 MUST NOT: do not fall back to plain when S256 is refused | Does not retry. A token endpoint failure is a 400 as is. | `tests/security.rs::a_token_endpoint_error_is_rejected`, `tests/security.rs::discovery_offering_only_plain_pkce_does_not_downgrade` |
+| §4.4 to §4.6 (AS): bind the challenge to the code, check the verifier | N/A: AS requirements | |
 
 ## OpenID Connect Core 1.0
 
-| 要件 | rp-bff での満たし方 | 証拠 |
+| Requirement | How rp-bff meets it | Evidence |
 |---|---|---|
-| §3.1.2.1 MUST、REQUIRED：`scope` に `openid`、`response_type`、`client_id`、`redirect_uri` を付ける | openidconnect の `authorize_url`（src/provider.rs:194）。`Config::scopes` は `openid` を重ねない（src/config.rs:108） | `tests/bff.rs::happy_path` |
-| §3.1.2.1 MUST、SHOULD：`redirect_uri` は登録したものと完全一致させ、https を使う | 設定の URL をそのまま送る。https か loopback の http だけで、query と fragment を持てない（src/config.rs:79） | `tests/bff.rs::happy_path`、`tests/security.rs::config_requires_https_except_for_loopback`、`tests/security.rs::a_redirect_uri_with_a_query_or_fragment_is_refused` |
-| §3.1.2.1 RECOMMENDED、MUST、§15.5.2：`state` を付け、`nonce` は推測できない値にする | ログインごとに、state は 32 バイト、nonce は 16 バイトの乱数 | `tests/security.rs::each_login_uses_a_fresh_state_nonce_and_pkce_verifier` |
-| §3.1.2.7 MUST：応答を RFC 6749 §4.1.2 と §10.12 に従って確かめる（state、error） | state の照合（src/flow.rs:63）、error は 400（src/flow.rs:96） | `tests/bff.rs::state_in_query_must_match_login_cookie`、`tests/bff.rs::error_from_the_op_is_rejected`、`tests/bff.rs::malformed_callback_query_gets_the_uniform_400` |
-| §3.1.3.1 MUST：登録した方式で client 認証し、`redirect_uri` を authorize と同じ値で送る（RFC 6749 §4.1.3） | `client_secret_basic` か `client_secret_post`（src/provider.rs:151） | `tests/bff.rs::happy_path`、`tests/bff.rs::client_secret_post_sends_credentials_in_the_body`、`tests/security.rs::the_token_request_repeats_the_redirect_uri` |
-| §3.1.3.3、§3.1.3.4：ID token の無い応答や error の応答でログインさせない | ID token が無ければ拒む（src/provider.rs:228）。交換の失敗は 400 | `tests/security.rs::a_token_response_without_an_id_token_is_rejected`、`tests/security.rs::a_token_endpoint_error_is_rejected` |
-| §3.1.3.5 MUST（RFC 6749 §5.1、§7.1）：token response を確かめる。理解できない `token_type` の access token を使わない | `token_type` が `Bearer`（大文字小文字を区別しない）でなければ、callback は理由を区別しない 400 で、セッションを作らない（src/provider.rs:223） | `tests/security.rs::a_token_type_other_than_bearer_is_rejected` |
-| §3.1.3.7 step 1 SHOULD：暗号化した ID token を復号する | N/A: 暗号化を取り決めない（JWE は openidconnect が拒む） | |
-| §3.1.3.7 step 2 MUST：`iss` が issuer と完全一致 | openidconnect の `IdTokenVerifier`（src/provider.rs:274）。`iss` の無い ID token は token response を読む段階で拒まれる | `tests/security.rs::an_id_token_from_another_issuer_is_rejected` |
-| §3.1.3.7 step 3 MUST：`aud` に client_id を含み、信頼しない別の audience を含まない | 同上。別の audience を信頼する関数は設定しない | `tests/security.rs::an_id_token_for_another_audience_is_rejected`、`tests/security.rs::an_id_token_with_an_untrusted_extra_audience_is_rejected` |
-| §3.1.3.7 step 4 SHOULD：拡張で `azp` が付くなら、その拡張に従って確かめる | N/A: そうした拡張を使わない | |
-| §3.1.3.7 step 5 SHOULD：`azp` があれば、自分の client_id であることを確かめる | openidconnect 4.1 は `azp` を確かめない（`IdTokenVerifier::verify_claims` の step 4〜5 はコメントアウトされている）ので、自分で確かめる。`azp` があれば client_id と一致しなければならず、`aud` が複数なら `azp` が無ければならない（src/provider.rs:262） | `tests/security.rs::an_id_token_authorized_for_another_party_is_rejected`、`src/provider.rs::azp_must_be_this_client_and_present_for_several_audiences` |
-| §3.1.3.7 step 6 MUST、MAY：署名を issuer の鍵で確かめる（token endpoint から受けたなら TLS で代えてもよい） | 代えずに JWKS で確かめる。鍵が見つからなければ JWKS を 1 回だけ取り直す（src/provider.rs:241） | `tests/security.rs::an_id_token_with_a_bad_signature_is_rejected`、`tests/security.rs::an_id_token_signed_by_an_unknown_key_is_rejected_after_one_refetch`、`tests/bff.rs::login_survives_key_rotation` |
-| §3.1.3.7 step 7 SHOULD、step 8：`alg` は RS256 か登録したもの。MAC は client secret を鍵にする | RS256 だけを許す（src/provider.rs:279）。public client の verifier なので、HMAC を client secret で確かめず拒む | `tests/security.rs::an_id_token_signed_with_the_client_secret_is_rejected`、`tests/security.rs::an_unsigned_id_token_is_rejected` |
-| §3.1.3.7 step 9 MUST：今が `exp` より前 | `IdTokenVerifier`。`exp` の無い ID token は token response を読む段階で拒まれる | `tests/security.rs::an_expired_id_token_is_rejected` |
-| §3.1.3.7 step 10：`iat` が今から離れすぎていれば拒んでよい（範囲は client が決める） | N/A: 確かめない。nonce は 1 回限りの `PendingLogin` から取るので、前に発行された ID token を後から通せない | |
-| §3.1.3.7 step 11 MUST、SHOULD：`nonce` が送った値と一致し、replay を防ぐ | `IdTokenVerifier` が SHA-256 にして比べる。nonce は 1 回限りの `PendingLogin` から取る | `tests/bff.rs::id_token_with_wrong_nonce_is_rejected`、`tests/security.rs::an_id_token_without_a_nonce_is_rejected`、`tests/bff.rs::replaying_a_callback_is_rejected` |
-| §3.1.3.7 step 12、13 SHOULD：`acr`、`auth_time` を確かめる | N/A: `acr_values`、`max_age`、`claims` を送らない | |
-| §3.1.3.8 MAY：`at_hash` で access token を確かめる | N/A: code フローでは任意。access token は token endpoint から TLS で直接受ける | |
-| §16.3、§16.6 SHOULD：署名で改ざんを防ぐ | step 6 と同じ | `tests/security.rs::an_id_token_with_a_bad_signature_is_rejected` |
-| §16.4 MUST NOT：access token を権限の無い相手に見せない | ブラウザに渡さず、`Debug` にも出さない | `tests/bff.rs::happy_path`、`tests/security.rs::tokens_and_session_ids_never_appear_in_a_url`、`tests/security.rs::debug_output_of_logins_and_sessions_holds_no_secret`、`tests/bff.rs::cookie_mode_session_cookie_does_not_hold_the_session_in_clear` |
-| §16.11：implicit を使わない | code フローだけ | `tests/bff.rs::happy_path` |
-| §16.12 SHOULD NOT：検証で誤りを見つけた瞬間にやめない（タイミング攻撃） | N/A: 署名と AEAD の検証は暗号ライブラリ（RustCrypto、ring）の中。state は定数時間で比べる（src/flow.rs:72）が、時間差はテストで示せない | |
-| §16.15 MUST：discovery の `issuer` と ID token の `iss` を一致させる | discovery の `issuer` を設定の issuer と比べ、ID token の `iss` も同じ値と比べる | `tests/security.rs::discovery_naming_another_issuer_is_refused`、`tests/security.rs::an_id_token_from_another_issuer_is_rejected` |
-| §16.17 MUST：TLS で守り、サーバー証明書を確かめる | reqwest と rustls（webpki-roots）が証明書を確かめる。issuer は https だけ（loopback を除く）。OP からのリダイレクトはたどらない（src/provider.rs:115） | `tests/security.rs::discovery_over_tls_refuses_an_untrusted_certificate`、`tests/security.rs::config_requires_https_except_for_loopback` |
-| §16.17 MUST、RFC 9700 §2.6：discovery が出す endpoint との通信も TLS で守る | discovery が出す `authorization_endpoint`、`token_endpoint`、`jwks_uri`、`userinfo_endpoint`、`end_session_endpoint` のどれかが https でなければ（loopback の http を除く）、`Bff::discover` が失敗する（src/provider.rs:129）。JWKS は discovery の途中で取ってしまうが、使う前に止まる | `tests/security.rs::discovery_with_a_plain_http_endpoint_is_refused` |
-| §16.19 MUST：MAC に使う client secret のエントロピー | N/A: HS256 などを許さない | |
-| §16.22 MUST NOT（OP）：redirect URI へ 307 で送らない | N/A: OP の要件 | |
+| §3.1.2.1 MUST, REQUIRED: send `openid` in `scope`, `response_type`, `client_id`, and `redirect_uri` | openidconnect's `authorize_url` (src/provider.rs:194). `Config::scopes` does not add `openid` twice (src/config.rs:108). | `tests/bff.rs::happy_path` |
+| §3.1.2.1 MUST, SHOULD: `redirect_uri` exactly matches the registered one and uses https | Sends the configured URL as is. Only https or loopback http, with no query or fragment (src/config.rs:79). | `tests/bff.rs::happy_path`, `tests/security.rs::config_requires_https_except_for_loopback`, `tests/security.rs::a_redirect_uri_with_a_query_or_fragment_is_refused` |
+| §3.1.2.1 RECOMMENDED, MUST, §15.5.2: send `state`, and make `nonce` unguessable | Per login, the state is 32 random bytes and the nonce is 16 random bytes. | `tests/security.rs::each_login_uses_a_fresh_state_nonce_and_pkce_verifier` |
+| §3.1.2.7 MUST: validate the response per RFC 6749 §4.1.2 and §10.12 (state, error) | State matching (src/flow.rs:63). An error gets 400 (src/flow.rs:96). | `tests/bff.rs::state_in_query_must_match_login_cookie`, `tests/bff.rs::error_from_the_op_is_rejected`, `tests/bff.rs::malformed_callback_query_gets_the_uniform_400` |
+| §3.1.3.1 MUST: authenticate the client with the registered method, and send the same `redirect_uri` as in authorize (RFC 6749 §4.1.3) | `client_secret_basic` or `client_secret_post` (src/provider.rs:151) | `tests/bff.rs::happy_path`, `tests/bff.rs::client_secret_post_sends_credentials_in_the_body`, `tests/security.rs::the_token_request_repeats_the_redirect_uri` |
+| §3.1.3.3, §3.1.3.4: do not log in on a response without an ID token or on an error response | Rejects a response without an ID token (src/provider.rs:228). A failed exchange gets 400. | `tests/security.rs::a_token_response_without_an_id_token_is_rejected`, `tests/security.rs::a_token_endpoint_error_is_rejected` |
+| §3.1.3.5 MUST (RFC 6749 §5.1, §7.1): validate the token response, and do not use an access token whose `token_type` the client does not understand | If `token_type` is not `Bearer` (case-insensitive), the callback gets a 400 that does not say why, and no session is created (src/provider.rs:223). | `tests/security.rs::a_token_type_other_than_bearer_is_rejected` |
+| §3.1.3.7 step 1 SHOULD: decrypt an encrypted ID token | N/A: encryption is not negotiated (openidconnect rejects JWE) | |
+| §3.1.3.7 step 2 MUST: `iss` exactly matches the issuer | openidconnect's `IdTokenVerifier` (src/provider.rs:274). An ID token without `iss` is rejected while the token response is parsed. | `tests/security.rs::an_id_token_from_another_issuer_is_rejected` |
+| §3.1.3.7 step 3 MUST: `aud` contains the client_id and no other untrusted audience | Same as above. No function that trusts other audiences is configured. | `tests/security.rs::an_id_token_for_another_audience_is_rejected`, `tests/security.rs::an_id_token_with_an_untrusted_extra_audience_is_rejected` |
+| §3.1.3.7 step 4 SHOULD: if an extension adds `azp`, validate it per that extension | N/A: no such extension is used | |
+| §3.1.3.7 step 5 SHOULD: if `azp` is present, check that it is this client_id | openidconnect 4.1 does not check `azp` (steps 4 and 5 in `IdTokenVerifier::verify_claims` are commented out), so the crate checks it itself. If `azp` is present it must equal the client_id, and if `aud` has several values `azp` must be present (src/provider.rs:262). | `tests/security.rs::an_id_token_authorized_for_another_party_is_rejected`, `src/provider.rs::azp_must_be_this_client_and_present_for_several_audiences` |
+| §3.1.3.7 step 6 MUST, MAY: check the signature with the issuer's key (TLS may replace this for a token endpoint response) | Does not use TLS in its place and checks with the JWKS. If the key is missing, fetches the JWKS once more (src/provider.rs:241). | `tests/security.rs::an_id_token_with_a_bad_signature_is_rejected`, `tests/security.rs::an_id_token_signed_by_an_unknown_key_is_rejected_after_one_refetch`, `tests/bff.rs::login_survives_key_rotation` |
+| §3.1.3.7 step 7 SHOULD, step 8: `alg` is RS256 or the registered one. A MAC uses the client secret as its key. | Allows RS256 only (src/provider.rs:279). The verifier is the public-client kind, so it rejects HMAC instead of checking it with the client secret. | `tests/security.rs::an_id_token_signed_with_the_client_secret_is_rejected`, `tests/security.rs::an_unsigned_id_token_is_rejected` |
+| §3.1.3.7 step 9 MUST: the current time is before `exp` | `IdTokenVerifier`. An ID token without `exp` is rejected while the token response is parsed. | `tests/security.rs::an_expired_id_token_is_rejected` |
+| §3.1.3.7 step 10: may reject an `iat` too far from now (the client chooses the range) | N/A: not checked. The nonce comes from a use-once `PendingLogin`, so an ID token issued earlier cannot pass later. | |
+| §3.1.3.7 step 11 MUST, SHOULD: `nonce` equals the value sent, and replay is prevented | `IdTokenVerifier` compares the SHA-256 of the values. The nonce comes from a use-once `PendingLogin`. | `tests/bff.rs::id_token_with_wrong_nonce_is_rejected`, `tests/security.rs::an_id_token_without_a_nonce_is_rejected`, `tests/bff.rs::replaying_a_callback_is_rejected` |
+| §3.1.3.7 step 12 SHOULD: check `acr` | N/A: `acr_values` and `claims` are not sent | |
+| §3.1.3.7 step 13 SHOULD: check `auth_time` and request re-authentication if too much time has elapsed | With `max_age`: `auth_time + max_age >= now - 30 s`, with `now` taken at the callback. With `prompt=login`: `auth_time >= login start - 30 s`. Every login, whatever it asked for, rejects an `auth_time` more than 30 s in the future, because the app reads it from the session to judge how recent a login is. What the login asked for is stored with the pending login (store or sealed cookie), so the callback query cannot relax it. The 30 s skew is `flow::AUTH_TIME_SKEW` (src/flow.rs) | `tests/security.rs::oidc_core_3_1_3_7_13_a_login_older_than_max_age_is_rejected`, `tests/security.rs::oidc_core_3_1_3_7_13_prompt_login_needs_an_authentication_after_the_login_began`, `tests/security.rs::an_auth_time_in_the_future_is_rejected_whatever_the_login_asked`, `tests/security.rs::the_callback_query_cannot_relax_what_the_login_asked_for` |
+| §3.1.2.1 `prompt`: `login`, `consent`, `select_account` may be requested; `none` must not be combined with other values | `/auth/login` forwards exactly one of `login`, `consent`, `select_account`. Anything else (`none`, a list, a repeat, unknown words) is dropped, and the login goes ahead without it. `none` is never forwarded: its `login_required` error response would end in the callback's generic 400 | `tests/security.rs::oidc_core_3_1_2_1_prompt_none_is_never_sent`, `tests/bff.rs::prompt_and_max_age_outside_the_allowlist_are_dropped`, `src/reauth.rs::prompt_takes_exactly_login_consent_and_select_account` |
+| §3.1.2.1 `max_age`; `max_age=0` is equivalent to `prompt=login` | `max_age` is ASCII digits up to one year (31,536,000 s), otherwise dropped. `prompt=login` is sent together with `max_age=0`, so the OP must return `auth_time` (§2) | `tests/security.rs::oidc_core_3_1_2_1_prompt_login_goes_out_with_max_age_zero`, `src/reauth.rs::max_age_is_decimal_digits_up_to_the_cap` |
+| §2 MUST: `auth_time` is present when `max_age` was requested | If the login asked for `max_age` or `prompt=login`, an ID token without `auth_time` is rejected (400, reason in the log). A malformed `auth_time` is rejected for every login | `tests/security.rs::oidc_core_2_auth_time_is_required_when_max_age_was_requested`, `tests/bff.rs::prompt_login_without_auth_time_is_rejected`, `tests/security.rs::a_malformed_auth_time_is_rejected_whatever_the_login_asked` |
+| §3.1.3.8 MAY: validate the access token with `at_hash` | N/A: optional in the code flow. The access token comes straight from the token endpoint over TLS. | |
+| §16.3, §16.6 SHOULD: prevent tampering with a signature | Same as step 6 | `tests/security.rs::an_id_token_with_a_bad_signature_is_rejected` |
+| §16.4 MUST NOT: do not show the access token to parties without authority | Not given to the browser and not printed by `Debug`. | `tests/bff.rs::happy_path`, `tests/security.rs::tokens_and_session_ids_never_appear_in_a_url`, `tests/security.rs::debug_output_of_logins_and_sessions_holds_no_secret`, `tests/bff.rs::cookie_mode_session_cookie_does_not_hold_the_session_in_clear` |
+| §16.11: do not use implicit | Code flow only | `tests/bff.rs::happy_path` |
+| §16.12 SHOULD NOT: do not stop validation at the first error found (timing attacks) | N/A: signature and AEAD checks happen inside the crypto libraries (RustCrypto, ring). The state is compared in constant time (src/flow.rs:72), but a test cannot show the absence of a timing difference. | |
+| §16.15 MUST: the discovery `issuer` matches the ID token's `iss` | Compares the discovery `issuer` with the configured issuer, and compares the ID token's `iss` with the same value. | `tests/security.rs::discovery_naming_another_issuer_is_refused`, `tests/security.rs::an_id_token_from_another_issuer_is_rejected` |
+| §16.17 MUST: protect with TLS and validate the server certificate | reqwest and rustls (webpki-roots) validate the certificate. The issuer is https only, except loopback. Redirects from the OP are not followed (src/provider.rs:115). | `tests/security.rs::discovery_over_tls_refuses_an_untrusted_certificate`, `tests/security.rs::config_requires_https_except_for_loopback` |
+| §16.17 MUST, RFC 9700 §2.6: also protect traffic to the endpoints discovery publishes with TLS | If any of `authorization_endpoint`, `token_endpoint`, `jwks_uri`, `userinfo_endpoint`, or `end_session_endpoint` from discovery is not https (except loopback http), `Bff::discover` fails (src/provider.rs:129). The JWKS is fetched during discovery, but the crate stops before using it. | `tests/security.rs::discovery_with_a_plain_http_endpoint_is_refused` |
+| §16.19 MUST: entropy of a client secret used for a MAC | N/A: HS256 and similar are not allowed | |
+| §16.22 MUST NOT (OP): do not redirect to the redirect URI with 307 | N/A: an OP requirement | |
 
 ## OpenID Connect Discovery 1.0
 
-| 要件 | rp-bff での満たし方 | 証拠 |
+| Requirement | How rp-bff meets it | Evidence |
 |---|---|---|
-| §4.3 MUST：返された `issuer` が、取りに行った issuer と同じ。違えばその情報を使わない | openidconnect の `discover_async` が比べ、`Bff::discover` が失敗する（src/provider.rs:122） | `tests/security.rs::discovery_naming_another_issuer_is_refused` |
+| §4.3 MUST: the returned `issuer` equals the issuer that was requested. If not, do not use the information. | openidconnect's `discover_async` compares them, and `Bff::discover` fails (src/provider.rs:122). | `tests/security.rs::discovery_naming_another_issuer_is_refused` |
 
 ## OpenID Connect RP-Initiated Logout 1.0
 
-| 要件 | rp-bff での満たし方 | 証拠 |
+| Requirement | How rp-bff meets it | Evidence |
 |---|---|---|
-| §2、§3 RECOMMENDED：`id_token_hint` を付ける | 終えるセッションの ID token を付ける（src/lib.rs:443） | `tests/bff.rs::logout_ends_the_session_and_redirects_to_the_op`、`tests/bff.rs::cookie_mode_logout_clears_every_chunk_and_sends_the_id_token_hint` |
-| §2 MUST、SHOULD：`post_logout_redirect_uri` は登録した値で、https を使う | 設定の値だけを送り、リクエストからは変えられない。https か loopback の http だけ | `tests/bff.rs::logout_ends_the_session_and_redirects_to_the_op`、`tests/security.rs::the_logout_target_cannot_be_steered_by_the_request`、`tests/security.rs::config_requires_https_except_for_loopback` |
-| §2：OP に送る前に RP のセッションを終える | store ではセッションを消し、Cookie を消してから 303（src/lib.rs:418） | `tests/bff.rs::logout_ends_the_session_and_redirects_to_the_op` |
-| §2.1：`end_session_endpoint` は discovery から得る | 無ければ `post_logout_redirect_uri` か `/` へ送る（src/lib.rs:436） | `tests/security.rs::logout_without_an_end_session_endpoint_goes_to_the_post_logout_uri` |
-| §4 MUST：ログアウトの要求は第三者に起こされうるので、確かめられない情報に頼らない | POST だけで、`Sec-Fetch-Site: same-origin` か、`Sec-Fetch-Site` が無ければアプリ自身の `Origin`（`redirect_uri` のオリジン）が付いた POST だけを受け、ほかは Cookie も store も変えずに 403（src/flow.rs:112）。Cookie を運ばない POST は Cookie を変えない | `tests/bff.rs::a_logout_without_a_session_cookie_touches_no_cookie`、`tests/bff.rs::logout_ends_the_session_and_redirects_to_the_op`、`tests/security.rs::logout_from_another_origin_does_not_end_the_session`、`src/flow.rs::logout_needs_the_apps_own_origin` |
+| §2, §3 RECOMMENDED: send `id_token_hint` | Sends the ID token of the session being ended (src/lib.rs:443). | `tests/bff.rs::logout_ends_the_session_and_redirects_to_the_op`, `tests/bff.rs::cookie_mode_logout_clears_every_chunk_and_sends_the_id_token_hint` |
+| §2 MUST, SHOULD: `post_logout_redirect_uri` is a registered value and uses https | Sends only the configured value, which a request cannot change. Only https or loopback http. | `tests/bff.rs::logout_ends_the_session_and_redirects_to_the_op`, `tests/security.rs::the_logout_target_cannot_be_steered_by_the_request`, `tests/security.rs::config_requires_https_except_for_loopback` |
+| §2: end the RP session before sending the user to the OP | In store mode, deletes the session, then deletes the cookies, then returns 303 (src/lib.rs:418). | `tests/bff.rs::logout_ends_the_session_and_redirects_to_the_op` |
+| §2.1: get `end_session_endpoint` from discovery | If it is missing, sends the user to `post_logout_redirect_uri` or `/` (src/lib.rs:436). | `tests/security.rs::logout_without_an_end_session_endpoint_goes_to_the_post_logout_uri` |
+| §4 MUST: a third party can trigger a logout request, so do not rely on information that cannot be verified | POST only. Accepts only a POST with `Sec-Fetch-Site: same-origin`, or, when `Sec-Fetch-Site` is missing, with the app's own `Origin` (the origin of `redirect_uri`). Anything else gets 403 and changes neither the cookies nor the store (src/flow.rs:112). A POST that carries no cookie changes no cookie. | `tests/bff.rs::a_logout_without_a_session_cookie_touches_no_cookie`, `tests/bff.rs::logout_ends_the_session_and_redirects_to_the_op`, `tests/security.rs::logout_from_another_origin_does_not_end_the_session`, `src/flow.rs::logout_needs_the_apps_own_origin` |
 
-## JWT BCP（RFC 8725）
+## JWT BCP (RFC 8725)
 
-| 要件 | rp-bff での満たし方 | 証拠 |
+| Requirement | How rp-bff meets it | Evidence |
 |---|---|---|
-| §2.8、§3.12 MUST：別の種類や別の宛先の JWT と取り違えない | 受ける JWT は token endpoint からの ID token だけ。`iss`、`aud`、`nonce` で自分宛てのものだけを通す | `tests/security.rs::an_id_token_for_another_audience_is_rejected`、`tests/bff.rs::id_token_with_wrong_nonce_is_rejected` |
-| §3.1 MUST：許す alg を絞り、鍵と alg を合わせる | RS256 だけ（src/provider.rs:279） | `tests/security.rs::an_unsigned_id_token_is_rejected`、`tests/security.rs::an_id_token_signed_with_the_client_secret_is_rejected` |
-| §3.2 MUST、SHOULD NOT：今も安全な alg だけを使い、`none` を受けない | 同上 | `tests/security.rs::an_unsigned_id_token_is_rejected` |
-| §3.3 MUST：暗号の操作をすべて確かめ、1 つでも失敗したら JWT 全体を拒む | 署名と claims の検証がすべて通ったときだけ `Session` を作る | `tests/security.rs::an_id_token_with_a_bad_signature_is_rejected` |
-| §3.4、§3.5、§3.6：ECDH-ES の入力、HMAC の鍵、暗号化の前の圧縮 | N/A: JWE も HMAC も使わない | |
-| §3.7 MUST：UTF-8 だけを使う | UTF-8 でない claims は token response を読む段階で拒まれる | `tests/security.rs::an_id_token_whose_claims_are_not_utf8_is_rejected` |
-| §3.8 MUST：鍵が issuer のものであることを確かめる | JWKS は discovery の `jwks_uri` からだけ取る。ヘッダーの `jku` や `jwk` で鍵を選ばない | `tests/security.rs::an_id_token_does_not_choose_its_own_key`、`tests/security.rs::an_id_token_signed_by_an_unknown_key_is_rejected_after_one_refetch` |
-| §3.9 MUST：`aud` を確かめる | OIDC Core §3.1.3.7 step 3 と同じ | `tests/security.rs::an_id_token_for_another_audience_is_rejected` |
-| §3.10 SHOULD：`jku` や `x5u` を使った SSRF を防ぐ | ヘッダーの URL を取りに行かない | `tests/security.rs::an_id_token_does_not_choose_its_own_key` |
-| §3.11 RECOMMENDED：`typ` で種類を明示する | N/A: ID token の `typ` は OIDC Core が決めていない。受ける JWT は ID token だけ | |
+| §2.8, §3.12 MUST: do not confuse a JWT with one of another kind or for another recipient | The only JWT accepted is the ID token from the token endpoint. `iss`, `aud`, and `nonce` let through only tokens meant for this client. | `tests/security.rs::an_id_token_for_another_audience_is_rejected`, `tests/bff.rs::id_token_with_wrong_nonce_is_rejected` |
+| §3.1 MUST: restrict the allowed algs, and match the key to the alg | RS256 only (src/provider.rs:279) | `tests/security.rs::an_unsigned_id_token_is_rejected`, `tests/security.rs::an_id_token_signed_with_the_client_secret_is_rejected` |
+| §3.2 MUST, SHOULD NOT: use only algs that are still secure, and do not accept `none` | Same as above | `tests/security.rs::an_unsigned_id_token_is_rejected` |
+| §3.3 MUST: validate every cryptographic operation, and reject the whole JWT if any one fails | `Session` is created only when the signature and every claim check pass. | `tests/security.rs::an_id_token_with_a_bad_signature_is_rejected` |
+| §3.4, §3.5, §3.6: ECDH-ES inputs, HMAC keys, compression before encryption | N/A: neither JWE nor HMAC is used | |
+| §3.7 MUST: use UTF-8 only | Claims that are not UTF-8 are rejected while the token response is parsed. | `tests/security.rs::an_id_token_whose_claims_are_not_utf8_is_rejected` |
+| §3.8 MUST: check that the key belongs to the issuer | The JWKS comes only from the discovery `jwks_uri`. The header's `jku` or `jwk` does not choose the key. | `tests/security.rs::an_id_token_does_not_choose_its_own_key`, `tests/security.rs::an_id_token_signed_by_an_unknown_key_is_rejected_after_one_refetch` |
+| §3.9 MUST: validate `aud` | Same as OIDC Core §3.1.3.7 step 3 | `tests/security.rs::an_id_token_for_another_audience_is_rejected` |
+| §3.10 SHOULD: prevent SSRF through `jku` or `x5u` | Does not fetch URLs from the header. | `tests/security.rs::an_id_token_does_not_choose_its_own_key` |
+| §3.11 RECOMMENDED: state the kind explicitly with `typ` | N/A: OIDC Core does not define `typ` for ID tokens. The only JWT accepted is the ID token. | |
 
-## OAuth 2.0 for Browser-Based Applications（draft-ietf-oauth-browser-based-apps-27）の BFF
+## BFF in OAuth 2.0 for Browser-Based Applications (draft-ietf-oauth-browser-based-apps-27)
 
-| 要件 | rp-bff での満たし方 | 証拠 |
+| Requirement | How rp-bff meets it | Evidence |
 |---|---|---|
-| §6.1.3.1 MUST：BFF は confidential client で、authorization code grant を使う | client secret で認証し、code フローだけ | `tests/bff.rs::happy_path` |
-| §6.1：token をブラウザに渡さない | store：Cookie はセッション ID だけ。cookie：AES-256-GCM で封じ、HttpOnly | `tests/bff.rs::happy_path`、`tests/bff.rs::cookie_mode_session_cookie_does_not_hold_the_session_in_clear`、`tests/security.rs::tokens_and_session_ids_never_appear_in_a_url` |
-| §6.1.3.2 MUST、SHOULD：Secure と HttpOnly を付け、Path=/ にし、Domain を付けない | 消すときも含めて、すべての Cookie に付ける（src/axum.rs:177） | `tests/bff.rs::happy_path`、`tests/security.rs::every_set_cookie_line_keeps_the_host_prefix_rules_and_names_each_cookie_once` |
-| §6.1.3.2 SHOULD：SameSite=Strict | 未対応: Lax にしている。callback は OP からのクロスサイトのトップレベル GET なので、Strict では login Cookie が届かずログインできない。session Cookie を Strict にすると、外のリンクから来たときにログインしていない扱いになる | |
-| §6.1.3.2 SHOULD：HTTP で置いたことを示す prefix（`__Host-Http-`） | 未対応: `__Host-` を使う。`__Host-Http-` は layered cookies の draft で、ブラウザの対応がまだ広くない | |
-| §6.1.3.2 SHOULD：token を入れる Cookie は暗号化する | cookie モードは AES-256-GCM で、AAD に Cookie の名前、issuer、client_id を入れる | `tests/bff.rs::cookie_mode_session_cookie_does_not_hold_the_session_in_clear`、`tests/bff.rs::cookie_mode_tampered_session_cookie_is_rejected`、`src/cookie.rs::aad_differs_by_name_issuer_and_client_id` |
-| §6.1.3.3 MUST：アプリの route の CSRF を適切に防ぐ | 未対応: アプリの route の CSRF 対策はアプリに任せ、README と docs/design.md に書いてある（examples/app は `Sec-Fetch-Site` と `Origin` を確かめる） | |
-| §6.1.3.3 MUST：ライブラリ自身の、状態を変える route の CSRF を防ぐ | ログインの開始と callback は state と login Cookie で守る。`POST /auth/logout` は、`Sec-Fetch-Site: same-origin` か、`Sec-Fetch-Site` が無ければアプリ自身の `Origin`（`redirect_uri` のオリジン）が付いた POST だけを受け、ほかは Cookie も store も変えずに 403。同じサイトの別のオリジン（兄弟のサブドメイン）からの POST は SameSite=Lax の Cookie を運ぶので、SameSite だけには頼らない | `tests/security.rs::logout_from_another_origin_does_not_end_the_session`、`src/flow.rs::logout_needs_the_apps_own_origin` |
-| §6.1.3.6 MUST：token を付けて転送する先を許可リストで絞る | N/A: API へのプロキシをしない（docs/design.md「入れないもの」） | |
-| §6.1.2.2：セッションの寿命を refresh token に合わせる | N/A: refresh token を使わない | |
-| §8.1 NOT RECOMMENDED：JS から読める Cookie に token を置く | HttpOnly | `tests/bff.rs::happy_path` |
-| §6.1.3.3.1、§9.4：同じサイトに別のアプリを置かない、1 つのオリジンに 1 つのアプリ | N/A: 配置の要件 | |
+| §6.1.3.1 MUST: the BFF is a confidential client and uses the authorization code grant | Authenticates with a client secret and uses only the code flow. | `tests/bff.rs::happy_path` |
+| §6.1: do not give tokens to the browser | Store mode: the cookie holds only the session ID. Cookie mode: sealed with AES-256-GCM and HttpOnly. | `tests/bff.rs::happy_path`, `tests/bff.rs::cookie_mode_session_cookie_does_not_hold_the_session_in_clear`, `tests/security.rs::tokens_and_session_ids_never_appear_in_a_url` |
+| §6.1.3.2 MUST, SHOULD: set Secure and HttpOnly, use Path=/, and set no Domain | Set on every cookie, including when deleting one (src/axum.rs:177). | `tests/bff.rs::happy_path`, `tests/security.rs::every_set_cookie_line_keeps_the_host_prefix_rules_and_names_each_cookie_once` |
+| §6.1.3.2 SHOULD: SameSite=Strict | Not supported: the crate uses Lax. The callback is a cross-site top-level GET from the OP, so under Strict the login cookie would not arrive and login would fail. A Strict session cookie would make a user who arrives from an outside link look logged out. | |
+| §6.1.3.2 SHOULD: a prefix that shows the cookie was set over HTTP (`__Host-Http-`) | Not supported: the crate uses `__Host-`. `__Host-Http-` comes from the layered cookies draft, and browser support is not yet wide. | |
+| §6.1.3.2 SHOULD: encrypt cookies that hold tokens | Cookie mode uses AES-256-GCM, with the cookie name, the issuer, and the client_id in the AAD. | `tests/bff.rs::cookie_mode_session_cookie_does_not_hold_the_session_in_clear`, `tests/bff.rs::cookie_mode_tampered_session_cookie_is_rejected`, `src/cookie.rs::aad_differs_by_name_issuer_and_client_id` |
+| §6.1.3.3 MUST: protect the app's routes from CSRF appropriately | Not supported: CSRF protection for app routes is left to the app, and the README and docs/design.md say so (examples/app checks `Sec-Fetch-Site` and `Origin`). | |
+| §6.1.3.3 MUST: protect the library's own state-changing routes from CSRF | The state and the login cookie protect the login start and the callback. `POST /auth/logout` accepts only a POST with `Sec-Fetch-Site: same-origin`, or, when `Sec-Fetch-Site` is missing, with the app's own `Origin` (the origin of `redirect_uri`). Anything else gets 403 and changes neither the cookies nor the store. A POST from another origin on the same site (a sibling subdomain) carries SameSite=Lax cookies, so the crate does not rely on SameSite alone. | `tests/security.rs::logout_from_another_origin_does_not_end_the_session`, `src/flow.rs::logout_needs_the_apps_own_origin` |
+| §6.1.3.6 MUST: restrict the destinations that get a forwarded token with an allowlist | N/A: there is no proxy to APIs ([docs/design.md, "Out of scope (v1)"](design.md#out-of-scope-v1)) | |
+| §6.1.2.2: align the session lifetime with the refresh token | N/A: refresh tokens are not used | |
+| §8.1 NOT RECOMMENDED: tokens in cookies that JS can read | HttpOnly | `tests/bff.rs::happy_path` |
+| §6.1.3.3.1, §9.4: no other apps on the same site, one app per origin | N/A: a deployment requirement | |
 
-## Cookies（draft-ietf-httpbis-rfc6265bis-22）
+## Cookies (draft-ietf-httpbis-rfc6265bis-22)
 
-| 要件 | rp-bff での満たし方 | 証拠 |
+| Requirement | How rp-bff meets it | Evidence |
 |---|---|---|
-| §4.1.1：1 つの応答で、同じ名前の Cookie に 2 つの `Set-Cookie` を送らない | 名前はどれも違う。ログインの開始で消す古い login Cookie が新しいものと同じ名前になるのは、state の先頭 8 文字が一致したとき（64^8 分の 1）だけで、そのときは消す行を先に送る（src/axum.rs:219） | `tests/security.rs::every_set_cookie_line_keeps_the_host_prefix_rules_and_names_each_cookie_once` |
-| §4.1.1 SHOULD：値は base64 などで符号化する | base64url（src/session.rs:45、src/cookie.rs:164） | `tests/security.rs::store_mode_every_login_mints_a_new_session_id_and_ends_the_old_one` |
-| §4.1.2.1 MUST NOT、§7.4：Cookie が決まった時刻に消えることに頼らない | 期限はサーバー側で `expires_at` を確かめる | `tests/bff.rs::expired_session_is_rejected`、`tests/bff.rs::expired_login_is_rejected`、`src/flow.rs::pending_login_expires_at_its_deadline_whatever_the_store_says` |
-| §4.1.3 SHOULD、§4.1.3.2：`__Host-` prefix（Secure、Path=/、Domain なし） | すべての Cookie の名前が `__Host-` で、消す行も要件を満たす。percent-encode した名前は `__Host-` として読まない | `tests/security.rs::every_set_cookie_line_keeps_the_host_prefix_rules_and_names_each_cookie_once`、`tests/bff.rs::a_session_cookie_under_an_encoded_name_is_not_a_session`、`tests/bff.rs::an_encoded_twin_does_not_override_the_real_session_cookie` |
-| §5.6、§5.8.3：ブラウザは名前や値に ASCII でない octet を持つ Cookie も保存して送る（アプリの JS や、`Domain=` を付けた兄弟のサブドメインが置ける） | `Cookie` ヘッダーを `;` ごとに bytes のまま区切り、UTF-8 でない組や解析できない組だけを飛ばす（src/axum.rs:33）。名前は送られたとおりに比べ、percent-decode しない | `tests/security.rs::a_cookie_that_is_not_ascii_hides_no_other_cookie` |
-| §6.1 SHOULD：Cookie を少なく小さく保ち、ブラウザが Cookie を落としても壊れない | ログインを始めるときに、送られてきた login Cookie のうち読めないものと期限の早いものを消し、新しいものを含めて 3 つまでにする（src/cookie.rs:245）。session の chunk は 4 つまで。chunk が欠けたら「セッションなし」 | `tests/bff.rs::repeated_logins_keep_only_the_newest_three_login_cookies`、`tests/bff.rs::starting_a_login_removes_unreadable_login_cookies`、`src/cookie.rs::a_new_login_keeps_the_two_expiring_last_and_drops_the_unreadable`、`src/cookie.rs::a_session_that_needs_too_many_cookies_is_refused`、`tests/bff.rs::cookie_mode_a_missing_chunk_is_not_a_session` |
-| §6.1 SHOULD：Cookie を少なく保つ（同時に始めたログイン） | 設計で受け入れた制限：3 つまでにするのはログインを始めるリクエストが送ってきた Cookie を見てからなので、同時に始めたログインはどれも同じ Cookie を見て、それぞれ自分の login Cookie を足す（src/cookie.rs:231）。次のログインで 3 つに戻る。同時に始めたログイン（一緒に復元された 2 つのタブ）がどれも終われることを、上限より優先した。同時に始められるのは同じオリジンのスクリプトだけで、それは自分で Cookie をいくらでも置ける（クロスサイトのナビゲーション、`<img>`、`<iframe>` は login Cookie を増やさない） | `tests/security.rs::concurrent_logins_each_keep_their_cookie_until_the_next_login`、`tests/bff.rs::two_logins_started_at_once_both_complete` |
-| §8.3 SHOULD：Cookie の中身を暗号化して署名し、Secure を付ける | store：値は乱数の ID。cookie：AES-256-GCM | `tests/bff.rs::cookie_mode_tampered_session_cookie_is_rejected`、`tests/bff.rs::happy_path` |
-| §8.4 SHOULD：session fixation を防ぐ | ログインのたびに新しい ID を作る | `tests/security.rs::store_mode_every_login_mints_a_new_session_id_and_ends_the_old_one`、`tests/bff.rs::a_session_cookie_under_an_encoded_name_is_not_a_session` |
-| §8.5、§8.6 SHOULD NOT：互いを信頼しないサービスを兄弟のドメインや同じホストに置かない | N/A: 配置の要件 | |
-| §8.8.1：SameSite だけを CSRF 対策にしない | browser-based-apps §6.1.3.3 の行と同じ。logout は `Sec-Fetch-Site` か `Origin` も確かめる | `tests/security.rs::logout_from_another_origin_does_not_end_the_session`、`src/flow.rs::logout_needs_the_apps_own_origin` |
+| §4.1.1: one response does not send two `Set-Cookie` lines for the same cookie name | All names differ. An old login cookie deleted at the start of a login has the same name as the new one only when the first 8 characters of the state match (1 in 64^8), and then the delete line goes first (src/axum.rs:219). | `tests/security.rs::every_set_cookie_line_keeps_the_host_prefix_rules_and_names_each_cookie_once` |
+| §4.1.1 SHOULD: encode values with base64 or similar | base64url (src/session.rs:45, src/cookie.rs:164) | `tests/security.rs::store_mode_every_login_mints_a_new_session_id_and_ends_the_old_one` |
+| §4.1.2.1 MUST NOT, §7.4: do not rely on a cookie disappearing at a set time | The server checks expiry through `expires_at`. | `tests/bff.rs::expired_session_is_rejected`, `tests/bff.rs::expired_login_is_rejected`, `src/flow.rs::pending_login_expires_at_its_deadline_whatever_the_store_says` |
+| §4.1.3 SHOULD, §4.1.3.2: the `__Host-` prefix (Secure, Path=/, no Domain) | Every cookie name starts with `__Host-`, and the delete lines meet the requirements too. A percent-encoded name is not read as `__Host-`. | `tests/security.rs::every_set_cookie_line_keeps_the_host_prefix_rules_and_names_each_cookie_once`, `tests/bff.rs::a_session_cookie_under_an_encoded_name_is_not_a_session`, `tests/bff.rs::an_encoded_twin_does_not_override_the_real_session_cookie` |
+| §5.6, §5.8.3: browsers store and send cookies with non-ASCII octets in the name or value (the app's JS, or a sibling subdomain with `Domain=`, can set them) | Splits the `Cookie` header on `;` as raw bytes, and skips only the pairs that are not UTF-8 or cannot be parsed (src/axum.rs:33). Names are compared as sent, without percent-decoding. | `tests/security.rs::a_cookie_that_is_not_ascii_hides_no_other_cookie` |
+| §6.1 SHOULD: keep cookies few and small, and keep working when the browser drops a cookie | At the start of a login, deletes the login cookies the browser sent that cannot be read, plus those that expire first, so that at most 3 remain, the new one included (src/cookie.rs:245). Session chunks are capped at 4. A missing chunk means "no session". | `tests/bff.rs::repeated_logins_keep_only_the_newest_three_login_cookies`, `tests/bff.rs::starting_a_login_removes_unreadable_login_cookies`, `src/cookie.rs::a_new_login_keeps_the_two_expiring_last_and_drops_the_unreadable`, `src/cookie.rs::a_session_that_needs_too_many_cookies_is_refused`, `tests/bff.rs::cookie_mode_a_missing_chunk_is_not_a_session` |
+| §6.1 SHOULD: keep cookies few (logins started at the same moment) | Accepted limit: the cap of 3 is applied to the cookies that the login-start request sent. Logins started at the same moment all see the same cookies, and each adds its own login cookie (src/cookie.rs:231). The next login brings the count back to 3. Letting every login started at the same moment finish (two tabs restored together) took priority over the cap. Only a script on the same origin can start logins at the same moment, and that script can set any number of cookies itself (cross-site navigation, `<img>`, and `<iframe>` do not add login cookies). | `tests/security.rs::concurrent_logins_each_keep_their_cookie_until_the_next_login`, `tests/bff.rs::two_logins_started_at_once_both_complete` |
+| §8.3 SHOULD: encrypt and sign cookie contents, and set Secure | Store mode: the value is a random ID. Cookie mode: AES-256-GCM. | `tests/bff.rs::cookie_mode_tampered_session_cookie_is_rejected`, `tests/bff.rs::happy_path` |
+| §8.4 SHOULD: prevent session fixation | Creates a new ID on every login. | `tests/security.rs::store_mode_every_login_mints_a_new_session_id_and_ends_the_old_one`, `tests/bff.rs::a_session_cookie_under_an_encoded_name_is_not_a_session` |
+| §8.5, §8.6 SHOULD NOT: do not put services that do not trust each other on sibling domains or the same host | N/A: a deployment requirement | |
+| §8.8.1: do not use SameSite as the only CSRF protection | Same as the browser-based-apps §6.1.3.3 row. Logout also checks `Sec-Fetch-Site` or `Origin`. | `tests/security.rs::logout_from_another_origin_does_not_end_the_session`, `src/flow.rs::logout_needs_the_apps_own_origin` |
 
 ## OWASP ASVS 4.0.3
 
-| 要件 | rp-bff での満たし方 | 証拠 |
+| Requirement | How rp-bff meets it | Evidence |
 |---|---|---|
-| V3.1.1、V8.3.1、V13.1.3 L1：セッションの token や機微なデータを URL に出さない | Cookie だけ | `tests/security.rs::tokens_and_session_ids_never_appear_in_a_url` |
-| V3.2.1 L1：認証のたびに新しいセッション token を作る | store：新しい ID を作り、前のセッションを消す。cookie：新しい nonce で封じ直す | `tests/security.rs::store_mode_every_login_mints_a_new_session_id_and_ends_the_old_one`、`src/cookie.rs::each_seal_uses_a_fresh_nonce` |
-| V3.2.2 L1、V3.2.4 L2：64 ビット以上のエントロピーで、承認された暗号アルゴリズムで作る | 32 バイトを `rand::rng()`（OS の乱数で種をまいた ChaCha）から作る（src/session.rs:45）。テストは形と毎回違うことを確かめる（乱数の質はテストで示せない） | `tests/security.rs::store_mode_every_login_mints_a_new_session_id_and_ends_the_old_one`、`src/session.rs::tokens_round_trip_and_reject_junk` |
-| V3.2.3 L1：ブラウザでは Secure な Cookie にだけ置く | Secure、HttpOnly | `tests/security.rs::every_set_cookie_line_keeps_the_host_prefix_rules_and_names_each_cookie_once` |
-| V3.3.1 L1：ログアウトと期限切れでセッションを無効にする（store モード） | store から消す（src/lib.rs:418）。期限は `expires_at` で確かめる | `tests/bff.rs::logout_ends_the_session_and_redirects_to_the_op`、`tests/bff.rs::expired_session_is_rejected` |
-| V3.3.1 L1：ログアウトでセッションを無効にする（cookie モード） | 未対応: ブラウザの Cookie を消すだけで、写した Cookie は期限まで通る。docs/sessions.md に書いたトレードオフで、`session_ttl` を短くするよう勧めている | |
-| V3.3.2 L1、L2：決まった時間で再認証させる（L2 は 12 時間か、30 分の無操作） | 既定は 8 時間の絶対期限（src/config.rs:98）。無操作の期限は無い | `tests/security.rs::store_mode_default_lifetimes_are_10_minutes_and_8_hours`、`tests/bff.rs::expired_session_is_rejected` |
-| V3.3.3、V3.3.4 L2：ほかのセッションを終える、一覧する | N/A: アプリと OP の機能 | |
-| V3.4.1〜V3.4.5 L1：Secure、HttpOnly、SameSite、`__Host-`、Path | src/axum.rs:177 | `tests/bff.rs::happy_path`、`tests/security.rs::every_set_cookie_line_keeps_the_host_prefix_rules_and_names_each_cookie_once` |
-| V3.5.1 L2：OAuth の連携を取り消せる | N/A: OP の機能 | |
-| V3.5.2 L2：静的な API secret ではなくセッションの token を使う | Cookie のセッション | `tests/bff.rs::auth_session_extractor_guards_app_routes` |
-| V3.5.3 L2：stateless な token を改ざん、鍵の差し替えから守る | cookie モード：AES-GCM、AAD、鍵の更新 | `tests/bff.rs::cookie_mode_tampered_session_cookie_is_rejected`、`tests/bff.rs::cookie_mode_session_cookies_do_not_open_under_another_client_id`、`tests/bff.rs::cookie_mode_key_rotation_keeps_old_cookies_until_the_old_key_is_dropped`、`tests/bff.rs::cookie_mode_login_cookie_pasted_as_the_session_is_rejected` |
-| V3.6.1、V3.6.2 L3：最大の認証時間を決め、最後の認証の時刻を受け取る | 未対応: `max_age` と `auth_time` を扱わない（L3） | |
-| V3.7.1 L1：大事な操作の前に再認証する | N/A: アプリの判断 | |
-| V8.1.1 L2、V8.2.1 L1：機微なデータをキャッシュさせない | ライブラリの応答には、500 も含めて `Cache-Control: no-store` を付ける（src/axum.rs:194） | `tests/bff.rs::happy_path`、`tests/security.rs::store_mode_a_failing_store_gets_a_500_that_is_not_cached`、`tests/bff.rs::unauthenticated_responses_are_not_cached`、`tests/security.rs::login_callback_and_logout_responses_are_bare_and_not_cached`、`tests/bff.rs::malformed_callback_query_gets_the_uniform_400` |
-| V8.2.2 L1：ブラウザの保存領域に機微なデータを置かない | store：乱数の ID だけ。cookie：暗号化 | `tests/bff.rs::cookie_mode_session_cookie_does_not_hold_the_session_in_clear`、`tests/bff.rs::happy_path` |
-| V8.2.3 L1：セッションの終わりにクライアントの認証済みデータを消す | N/A: フロントエンドの仕事 | |
-| V13.2.1、V14.5.1 L1：操作に合った HTTP メソッドだけを受ける | logout は POST だけ（GET は 405） | `tests/bff.rs::logout_ends_the_session_and_redirects_to_the_op` |
-| V13.2.3 L1：Cookie を使う API は CSRF を防ぐ | アプリの route はアプリに任せる。ライブラリの logout は、`Sec-Fetch-Site: same-origin` か、`Sec-Fetch-Site` が無ければアプリ自身の `Origin`（`redirect_uri` のオリジン）が付いた POST だけを受け、ほかは Cookie も store も変えずに 403 | `tests/security.rs::logout_from_another_origin_does_not_end_the_session`、`src/flow.rs::logout_needs_the_apps_own_origin` |
-| V14.4.1 L1：Content-Type と charset を付ける | `text/plain; charset=utf-8` と `application/json` | `tests/security.rs::library_responses_carry_a_content_type_and_grant_no_cors` |
-| V14.4.2 L1：API の応答に `Content-Disposition` を付ける | N/A: `/auth/session` はフロントエンドが fetch で読む JSON で、ブラウザに表示させない。判断の分かれる項目 | |
-| V14.4.3、V14.4.4、V14.4.5、V14.4.7 L1：CSP、`X-Content-Type-Options: nosniff`、HSTS、frame-ancestors | N/A: アプリかプロキシの層で全応答に付けるもの。ライブラリは HTML を返さず、正しい Content-Type を付ける | |
-| V14.4.6 L1：Referrer-Policy | 付けない。callback は文書を読み込まない 303 なので、code の入った URL が Referer に出る文書が無い | `tests/security.rs::login_callback_and_logout_responses_are_bare_and_not_cached` |
-| V14.5.2 L1：`Origin` で認証や認可を決めない | 認証と認可には `Origin` を使わない。別のオリジンからのリクエストでも、セッションの有無だけで決まる。`Origin` を読むのは logout の CSRF 対策（`Sec-Fetch-Site` を送らないブラウザのため）だけで、通すのはアプリ自身のオリジンのときに限る | `tests/security.rs::library_responses_carry_a_content_type_and_grant_no_cors`、`tests/security.rs::logout_from_another_origin_does_not_end_the_session` |
-| V14.5.3 L1：CORS は許可リストにし、`null` を許さない | CORS のヘッダーを付けない | `tests/security.rs::library_responses_carry_a_content_type_and_grant_no_cors` |
+| V3.1.1, V8.3.1, V13.1.3 L1: do not put session tokens or sensitive data in URLs | Cookies only | `tests/security.rs::tokens_and_session_ids_never_appear_in_a_url` |
+| V3.2.1 L1: create a new session token on every authentication | Store mode: creates a new ID and deletes the earlier session. Cookie mode: seals again with a new nonce. | `tests/security.rs::store_mode_every_login_mints_a_new_session_id_and_ends_the_old_one`, `src/cookie.rs::each_seal_uses_a_fresh_nonce` |
+| V3.2.2 L1, V3.2.4 L2: at least 64 bits of entropy, created with an approved cryptographic algorithm | 32 bytes from `rand::rng()` (ChaCha seeded from the OS random source) (src/session.rs:45). The tests check the format and that the value differs each time (a test cannot show the quality of the randomness). | `tests/security.rs::store_mode_every_login_mints_a_new_session_id_and_ends_the_old_one`, `src/session.rs::tokens_round_trip_and_reject_junk` |
+| V3.2.3 L1: in the browser, store only in Secure cookies | Secure, HttpOnly | `tests/security.rs::every_set_cookie_line_keeps_the_host_prefix_rules_and_names_each_cookie_once` |
+| V3.3.1 L1: invalidate the session on logout and on expiry (store mode) | Deletes it from the store (src/lib.rs:418). Expiry is checked through `expires_at`. | `tests/bff.rs::logout_ends_the_session_and_redirects_to_the_op`, `tests/bff.rs::expired_session_is_rejected` |
+| V3.3.1 L1: invalidate the session on logout (cookie mode) | Not supported: logout only deletes the browser's cookie, and a copied cookie works until it expires. This is the tradeoff described in docs/sessions.md, which recommends a short `session_ttl`. | |
+| V3.3.2 L1, L2: require re-authentication after a set time (L2: 12 hours, or 30 minutes of inactivity) | The default is an absolute lifetime of 8 hours (src/config.rs:98). There is no inactivity timeout. | `tests/security.rs::store_mode_default_lifetimes_are_10_minutes_and_8_hours`, `tests/bff.rs::expired_session_is_rejected` |
+| V3.3.3, V3.3.4 L2: end other sessions, list sessions | N/A: app and OP features | |
+| V3.4.1 to V3.4.5 L1: Secure, HttpOnly, SameSite, `__Host-`, Path | src/axum.rs:177 | `tests/bff.rs::happy_path`, `tests/security.rs::every_set_cookie_line_keeps_the_host_prefix_rules_and_names_each_cookie_once` |
+| V3.5.1 L2: OAuth grants can be revoked | N/A: an OP feature | |
+| V3.5.2 L2: use session tokens, not static API secrets | A cookie session | `tests/bff.rs::auth_session_extractor_guards_app_routes` |
+| V3.5.3 L2: protect stateless tokens against tampering and key substitution | Cookie mode: AES-GCM, AAD, key rotation | `tests/bff.rs::cookie_mode_tampered_session_cookie_is_rejected`, `tests/bff.rs::cookie_mode_session_cookies_do_not_open_under_another_client_id`, `tests/bff.rs::cookie_mode_key_rotation_keeps_old_cookies_until_the_old_key_is_dropped`, `tests/bff.rs::cookie_mode_login_cookie_pasted_as_the_session_is_rejected` |
+| V3.6.1, V3.6.2 L3: set a maximum authentication age, and receive the time of the last authentication | Accepted limit: an app can demand a recent login with `AuthSession::auth_time()` and `/auth/login?prompt=login` or `max_age`, and the callback rejects an ID token that does not show it. The session's own lifetime is still `session_ttl`, not a maximum authentication age. | `tests/security.rs::oidc_core_3_1_3_7_13_a_login_older_than_max_age_is_rejected`, `tests/security.rs::the_session_reports_the_auth_time_the_op_asserted` |
+| V3.7.1 L1: re-authenticate before sensitive operations | N/A: the app's decision | |
+| V8.1.1 L2, V8.2.1 L1: do not let sensitive data be cached | Library responses, 500s included, carry `Cache-Control: no-store` (src/axum.rs:194). | `tests/bff.rs::happy_path`, `tests/security.rs::store_mode_a_failing_store_gets_a_500_that_is_not_cached`, `tests/bff.rs::unauthenticated_responses_are_not_cached`, `tests/security.rs::login_callback_and_logout_responses_are_bare_and_not_cached`, `tests/bff.rs::malformed_callback_query_gets_the_uniform_400` |
+| V8.2.2 L1: no sensitive data in browser storage | Store mode: only a random ID. Cookie mode: encrypted. | `tests/bff.rs::cookie_mode_session_cookie_does_not_hold_the_session_in_clear`, `tests/bff.rs::happy_path` |
+| V8.2.3 L1: clear authenticated data on the client at the end of the session | N/A: the frontend's job | |
+| V13.2.1, V14.5.1 L1: accept only the HTTP methods that fit the operation | Logout is POST only (GET gets 405). | `tests/bff.rs::logout_ends_the_session_and_redirects_to_the_op` |
+| V13.2.3 L1: APIs that use cookies prevent CSRF | App routes are left to the app. The library's logout accepts only a POST with `Sec-Fetch-Site: same-origin`, or, when `Sec-Fetch-Site` is missing, with the app's own `Origin` (the origin of `redirect_uri`). Anything else gets 403 and changes neither the cookies nor the store. | `tests/security.rs::logout_from_another_origin_does_not_end_the_session`, `src/flow.rs::logout_needs_the_apps_own_origin` |
+| V14.4.1 L1: set Content-Type and charset | `text/plain; charset=utf-8` and `application/json` | `tests/security.rs::library_responses_carry_a_content_type_and_grant_no_cors` |
+| V14.4.2 L1: set `Content-Disposition` on API responses | N/A: `/auth/session` is JSON that the frontend reads with fetch, and the browser does not display it. This item is open to judgment. | |
+| V14.4.3, V14.4.4, V14.4.5, V14.4.7 L1: CSP, `X-Content-Type-Options: nosniff`, HSTS, frame-ancestors | N/A: these belong on every response, set in the app or proxy layer. The library returns no HTML and sets a correct Content-Type. | |
+| V14.4.6 L1: Referrer-Policy | Not set. The callback is a 303 that loads no document, so no document exists whose Referer could carry the URL with the code. | `tests/security.rs::login_callback_and_logout_responses_are_bare_and_not_cached` |
+| V14.5.2 L1: do not base authentication or authorization on `Origin` | `Origin` plays no part in authentication or authorization. A request from another origin is decided only by whether a session exists. `Origin` is read only for logout CSRF protection (for browsers that do not send `Sec-Fetch-Site`), and it lets the request through only when it is the app's own origin. | `tests/security.rs::library_responses_carry_a_content_type_and_grant_no_cors`, `tests/security.rs::logout_from_another_origin_does_not_end_the_session` |
+| V14.5.3 L1: CORS uses an allowlist and does not allow `null` | Sets no CORS headers. | `tests/security.rs::library_responses_carry_a_content_type_and_grant_no_cors` |

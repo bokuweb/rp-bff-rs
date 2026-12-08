@@ -1,6 +1,6 @@
 //! The axum layer: routes, cookies and redirects. Decisions live in `flow`.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::{
     Json, Router,
@@ -10,7 +10,6 @@ use axum::{
     routing::{get, post},
 };
 use cookie::{Cookie, SameSite};
-use serde::Deserialize;
 use tracing::{error, warn};
 
 use crate::{
@@ -18,6 +17,7 @@ use crate::{
     config::{LOGIN_PATH, LOGOUT_PATH, SESSION_PATH},
     cookie::{CookieChange, Presented},
     flow::{self, CallbackQuery},
+    reauth::Reauth,
     session::{ReturnTo, Session, UnixMillis},
 };
 
@@ -39,9 +39,13 @@ fn presented(headers: &HeaderMap) -> Presented {
         headers
             .get_all(header::COOKIE)
             .iter()
-            .flat_map(|v| v.as_bytes().split(|&b| b == b';'))
-            .filter_map(cookie_pair),
+            .flat_map(|v| cookie_pairs(v.as_bytes())),
     )
+}
+
+/// The pairs one `Cookie` header value holds, under the rules above.
+pub(crate) fn cookie_pairs(value: &[u8]) -> impl Iterator<Item = (String, String)> + '_ {
+    value.split(|&b| b == b';').filter_map(cookie_pair)
 }
 
 fn cookie_pair(pair: &[u8]) -> Option<(String, String)> {
@@ -128,6 +132,29 @@ impl AuthSession {
         &self.session.claims
     }
 
+    /// When the user last authenticated at the OP (the ID token's
+    /// `auth_time`), if the OP said. The OP only has to say when the login
+    /// asked for `max_age`, or for `prompt=login` (which this crate sends with
+    /// `max_age=0`).
+    ///
+    /// A handler that needs a recent login before a sensitive action checks
+    /// it here, and sends the browser to
+    /// `/auth/login?prompt=login&return_to=<this page>` when it is `None` or
+    /// too old. Do not count on the redirect alone: the query string is the
+    /// browser's, and the callback enforces only what the login that was
+    /// started asked for.
+    ///
+    /// The time is the OP's word. Every login refuses an `auth_time` more
+    /// than 30 s after the callback's clock, so it is never far in the
+    /// future, but it can be slightly ahead when the OP's clock is. Measure
+    /// its age with `SystemTime::now().duration_since(t).unwrap_or_default()`,
+    /// not `t.elapsed()`, which fails for a time ahead of the clock and would
+    /// make a fresh login look stale.
+    pub fn auth_time(&self) -> Option<SystemTime> {
+        let millis = self.session.auth_time?.0;
+        UNIX_EPOCH.checked_add(Duration::from_millis(millis))
+    }
+
     /// The access token, or `None` once it has expired. The session can
     /// outlive it (there is no refresh); a handler that needs a token then
     /// sends the browser to `/auth/login` again.
@@ -198,22 +225,38 @@ fn no_store(mut response: Response) -> Response {
     response
 }
 
-#[derive(Deserialize)]
-struct LoginQuery {
-    return_to: Option<String>,
+/// What `/auth/login`'s query string asks for: `return_to`, `prompt` and
+/// `max_age`. Each parameter counts only when it appears exactly once and
+/// parses; one that does not (a repeat, a `prompt=none`, a `max_age` of `-1`)
+/// is dropped by itself, as a `return_to` that is not a local path becomes
+/// `/`. Anything else in the query is ignored.
+pub(crate) fn login_params(pairs: &[(String, String)]) -> (ReturnTo, Reauth) {
+    let once = |name: &str| {
+        let mut found = pairs.iter().filter(|(k, _)| k == name).map(|(_, v)| v);
+        match (found.next(), found.next()) {
+            (Some(v), None) => Some(v.as_str()),
+            _ => None,
+        }
+    };
+    (
+        once("return_to").map_or_else(ReturnTo::root, ReturnTo::parse),
+        Reauth::parse(once("prompt"), once("max_age")),
+    )
 }
 
 async fn login(
     State(bff): State<Bff>,
     headers: HeaderMap,
-    query: Result<Query<LoginQuery>, QueryRejection>,
+    query: Result<Query<Vec<(String, String)>>, QueryRejection>,
 ) -> Response {
-    // A query that does not parse (a repeated `return_to`, say) is the same as none.
-    let return_to = query
-        .ok()
-        .and_then(|Query(q)| q.return_to)
-        .map_or_else(ReturnTo::root, |r| ReturnTo::parse(&r));
-    match bff.start_login(&presented(&headers), return_to).await {
+    // A query that does not parse is the same as none.
+    let (return_to, reauth) = query
+        .map(|Query(pairs)| login_params(&pairs))
+        .unwrap_or_else(|_| (ReturnTo::root(), Reauth::default()));
+    match bff
+        .start_login(&presented(&headers), return_to, reauth)
+        .await
+    {
         Ok((url, started)) => {
             let cookie = login_cookie(&started.cookie_name, started.cookie_value, bff.login_ttl());
             // The removals first: should one share the new cookie's name, the
@@ -288,7 +331,63 @@ async fn session(auth: AuthSession) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::cookie_pair;
+    use super::{cookie_pair, login_params};
+    use crate::reauth::{MaxAge, Prompt};
+
+    fn params(pairs: &[(&str, &str)]) -> (String, Option<Prompt>, Option<u32>) {
+        let pairs: Vec<_> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let (return_to, reauth) = login_params(&pairs);
+        (
+            return_to.as_str().to_owned(),
+            reauth.prompt,
+            reauth.max_age.map(MaxAge::secs),
+        )
+    }
+
+    #[test]
+    fn each_login_parameter_stands_or_falls_alone() {
+        let all = params(&[("return_to", "/x"), ("prompt", "login"), ("max_age", "60")]);
+        assert_eq!(all, ("/x".into(), Some(Prompt::Login), Some(60)));
+        assert_eq!(params(&[]), ("/".into(), None, None));
+        // A repeat drops that parameter only.
+        assert_eq!(
+            params(&[
+                ("return_to", "/a"),
+                ("return_to", "/b"),
+                ("prompt", "consent")
+            ]),
+            ("/".into(), Some(Prompt::Consent), None)
+        );
+        assert_eq!(
+            params(&[
+                ("return_to", "/a"),
+                ("prompt", "login"),
+                ("prompt", "login")
+            ]),
+            ("/a".into(), None, None)
+        );
+        assert_eq!(
+            params(&[("max_age", "1"), ("max_age", "2"), ("return_to", "/a")]),
+            ("/a".into(), None, None)
+        );
+        // A bad value drops that parameter only.
+        assert_eq!(
+            params(&[
+                ("return_to", "//evil"),
+                ("prompt", "none"),
+                ("max_age", "5")
+            ]),
+            ("/".into(), None, Some(5))
+        );
+        // Names are exact, and strangers are ignored.
+        assert_eq!(
+            params(&[("Prompt", "login"), ("max-age", "5"), ("x", "y")]),
+            ("/".into(), None, None)
+        );
+    }
 
     fn pair(raw: &str) -> Option<(String, String)> {
         cookie_pair(raw.as_bytes())

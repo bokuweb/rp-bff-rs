@@ -24,7 +24,7 @@ const LOGIN_COOKIE_ID_LEN: usize = 8;
 /// its own included. Any page can send the browser to `/auth/login`, and
 /// without a bound the cookies would grow the request header until proxies
 /// refuse every request.
-const MAX_LOGINS: usize = 3;
+pub(crate) const MAX_LOGINS: usize = 3;
 
 /// The sealed session is one logical cookie split over `<this>.0`, `.1`, …
 /// This is also the name part of its AAD, so every chunk set opens under one
@@ -33,11 +33,11 @@ pub(crate) const SESSION_AAD: &str = "__Host-bff-sess";
 const CHUNK_PREFIX: &str = "__Host-bff-sess.";
 /// Bytes of value per chunk. With the name and attributes this stays under the
 /// 4096 bytes browsers allow per cookie.
-const CHUNK_BYTES: usize = 3800;
+pub(crate) const CHUNK_BYTES: usize = 3800;
 /// A sealed session needing more is refused rather than sent to a browser that
 /// would drop it. 4 chunks are about 15 KB, and proxies commonly cap the whole
 /// request header at 8 to 16 KB.
-const MAX_CHUNKS: usize = 4;
+pub(crate) const MAX_CHUNKS: usize = 4;
 // The chunk count is written as one digit in front of the sealed value.
 const _: () = assert!(MAX_CHUNKS < 10);
 

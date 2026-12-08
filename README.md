@@ -1,26 +1,26 @@
 # rp-bff-rs
 
-axum のアプリを OIDC の RP（Relying Party）にする crate です。BFF（Backend for Frontend）の形で動きます。
+This crate makes an axum app an OIDC RP (Relying Party). It works in the BFF (Backend for Frontend) pattern.
 
-- ブラウザが持つのは `__Host-bff-session` の Cookie に入ったセッション ID だけで、token はサーバー側の store に置きます
-- ログインは authorization code フローだけで、`nonce` と PKCE（S256）を必ず付けます
-- ログインごとに login Cookie（`__Host-bff-login-<state の先頭 8 文字>`）を作るので、同じブラウザで複数のログインを同時に進められます。同時に始めたログインも互いを上書きしません（ログインを始めるときに残すのは新しい 3 つまで）
-- callback では、state と login Cookie の一致、1 回限りの使用、RFC 9207 の `iss`、ID token の署名（RS256）、`iss`、`aud`、`exp`、`nonce` を確かめます
-- OP が鍵を更新したときは、JWKS を 1 回だけ取り直して確かめ直します
+- The browser holds only a session ID in the `__Host-bff-session` cookie. Tokens stay in a server-side store.
+- Login uses only the authorization code flow, and every login sends `nonce` and PKCE (S256).
+- Each login gets its own login cookie (`__Host-bff-login-<first 8 characters of the state>`), so one browser can run several logins at the same time. Logins started at the same moment do not overwrite each other either. Starting a login keeps at most the 3 newest login cookies.
+- The callback checks that the state matches the login cookie, that the login is used only once, the RFC 9207 `iss`, the ID token signature (RS256), and the ID token's `iss`, `aud`, `exp`, and `nonce`.
+- When the OP rotates its keys, the crate fetches the JWKS once more and checks again.
 
-fraim-auth を直接の OP として使うために作りましたが、中身は標準の OIDC だけです。設計は [docs/design.md](docs/design.md) に、仕様の要件とそれを示すテストの対応は [docs/security.md](docs/security.md) にあります。
+It was written to use fraim-auth directly as the OP, but it uses only standard OIDC. The design is in [docs/design.md](docs/design.md). The map from each spec requirement to the tests that show it is in [docs/security.md](docs/security.md).
 
-## 使い方
+## Usage
 
 ```rust
 use std::sync::Arc;
 use rp_bff::{AuthSession, Bff, Config, MemoryStore};
 
 let config = Config::new(
-    "https://auth.example.com",              // issuer（discovery の issuer と完全一致）
+    "https://auth.example.com",              // issuer (must equal the discovery issuer exactly)
     "client-id",
     "client-secret",
-    "https://app.example.com/auth/callback", // redirect_uri。このパスに callback が付く
+    "https://app.example.com/auth/callback", // redirect_uri. The callback is served at this path.
 )?
 .post_logout_redirect_uri("https://app.example.com/")?;
 
@@ -31,16 +31,16 @@ let app: axum::Router = axum::Router::<Bff>::new()
     .with_state(bff);
 ```
 
-`bff.router()` が足す route：
+`bff.router()` adds these routes:
 
-| route | 動き |
+| route | behavior |
 |---|---|
-| `GET /auth/login?return_to=/path` | OP の authorize へ 303。`return_to` はサイト内の 512 バイトまでのパスだけを受け、それ以外は `/` にする |
-| `GET <redirect_uri のパス>` | code を token に交換し、新しいセッションを作って `return_to` へ 303。失敗は理由を区別しない 400（理由は `tracing` に出す） |
-| `POST /auth/logout` | セッションを消し、OP の `end_session_endpoint` へ 303（RP-Initiated Logout 1.0）。アプリ自身のオリジンからの POST（`Sec-Fetch-Site: same-origin`、それが無ければ `Origin`）だけを受け、ほかは 403 |
-| `GET /auth/session` | `{"sub": …, "claims": {…}}`。セッションが無ければ 401 |
+| `GET /auth/login?return_to=/path&prompt=login&max_age=300` | 303 to the OP's authorize endpoint. `return_to` accepts only a path on this site of up to 512 bytes. Anything else becomes `/`. `prompt` is forwarded only as `login`, `consent` or `select_account`, and `max_age` only as whole seconds up to one year. Anything else is dropped, each parameter on its own. `prompt=login` is sent with `max_age=0`. If either was forwarded, the callback accepts only an ID token whose `auth_time` meets it (400 otherwise). |
+| `GET <path of redirect_uri>` | Exchanges the code for tokens, creates a new session, and returns 303 to `return_to`. A failure gets a 400 that does not say why. The reason goes to `tracing`. |
+| `POST /auth/logout` | Deletes the session and returns 303 to the OP's `end_session_endpoint` (RP-Initiated Logout 1.0). It accepts only a POST from the app's own origin (`Sec-Fetch-Site: same-origin`, or `Origin` when that header is missing). Anything else gets 403. |
+| `GET /auth/session` | `{"sub": …, "claims": {…}}`. 401 when there is no session. |
 
-アプリが自分の state を持つときは、`FromRef` で `Bff` を取り出せるようにします。
+If your app has its own state, let `FromRef` extract `Bff` from it.
 
 ```rust
 #[derive(Clone)]
@@ -58,45 +58,47 @@ let app = Router::new()
     .with_state(AppState { bff, db });
 ```
 
-アプリのハンドラは `AuthSession` を引数に取れば、ログインしていないときに 401 を返せます。`AuthSession::sub()` と `AuthSession::claims()` から ID token の `sub` と claims を、`AuthSession::access_token()` から access token を読めます。access token は期限を過ぎると `None` になります（セッションは残ります）。access token を期限に関わらず読む口はありません。
+An app handler that takes `AuthSession` as an argument returns 401 when nobody is logged in. `AuthSession::sub()` and `AuthSession::claims()` give the ID token's `sub` and claims. `AuthSession::access_token()` gives the access token. After the access token expires it returns `None`, and the session stays. No API reads the access token regardless of its expiry.
 
-`POST /auth/logout` は、ほかのオリジンから（兄弟のサブドメインを含む）なら 403 を返し、セッションも Cookie も変えません。`fetch` で呼ぶときも、ブラウザが付ける `Sec-Fetch-Site` と `Origin` のままで通ります。一方 `AuthSession` の後ろの route は CSRF 対策を SameSite=Lax だけに頼るので、状態を変える route では `Sec-Fetch-Site` やカスタムヘッダーなども確かめてください。
+For a sensitive action, check how recent the login is with `AuthSession::auth_time()` (the ID token's `auth_time`, or `None` if the OP did not send one). When it is `None` or too old, send the browser to `/auth/login?prompt=login&return_to=<this page>`. Check it in the handler itself: the query string belongs to the browser, so the redirect alone proves nothing. The example app's `/sensitive` page does this.
 
-client の認証は既定で `client_secret_basic` です。`Config::client_auth(ClientAuth::Post)` で `client_secret_post` にできます。
+`POST /auth/logout` returns 403 for a request from another origin, sibling subdomains included, and changes neither the session nor any cookie. A call through `fetch` passes with the `Sec-Fetch-Site` and `Origin` headers the browser adds. Routes behind `AuthSession` rely on SameSite=Lax alone for CSRF protection, though. On a route that changes state, also check `Sec-Fetch-Site`, a custom header, or something similar.
 
-## store
+Client authentication is `client_secret_basic` by default. `Config::client_auth(ClientAuth::Post)` switches it to `client_secret_post`.
 
-store は 3 つ同梱しています。
+## Stores
 
-| store | feature | 向いている場面 |
+The crate ships 3 stores.
+
+| store | feature | fits |
 |---|---|---|
-| `MemoryStore` | 既定 | 開発、テスト、1 プロセスの本番（再起動でセッションが消える） |
-| `DynamoStore` | `dynamodb` | AWS で複数台。TTL 属性 `ttl` で掃除する |
-| `PostgresStore` | `postgres` | すでに Postgres がある。`delete_expired()` を定期的に呼ぶ |
+| `MemoryStore` | default | development, tests, production with a single process (a restart loses the sessions) |
+| `DynamoStore` | `dynamodb` | several instances on AWS. The TTL attribute `ttl` cleans up. |
+| `PostgresStore` | `postgres` | you already run Postgres. Call `delete_expired()` on a schedule. |
 
 ```toml
-rp-bff = { version = "0.1", features = ["dynamodb"] } # または "postgres"
+rp-bff = { version = "0.1", features = ["dynamodb"] } # or "postgres"
 ```
 
-どの store も `take_login` を「読んで消す」不可分な 1 操作で行います（code の使い回しの拒否がこれに依っています）。期限は crate が `expires_at` で確かめるので、store の TTL は掃除のためだけに使えば足ります。ほかの DB を使うときは `SessionStore` を実装し、`tests/store_conformance.rs` の `conformance` で同梱の store と同じ挙動か確かめられます。選び方は [docs/sessions.md](docs/sessions.md) にあります。
+Every store runs `take_login` as one atomic read-and-delete. Rejecting a reused code depends on this. The crate checks expiry itself through `expires_at`, so a store's TTL only needs to clean up. To use another database, implement `SessionStore`. The `conformance` test in `tests/store_conformance.rs` checks that your store behaves like the bundled ones. [docs/sessions.md](docs/sessions.md) explains how to choose.
 
-## セッションを Cookie に入れる
+## Sessions in cookies
 
-DB を持ちたくない小さなアプリでは、セッションを暗号化して Cookie に入れられます（next-auth の JWT strategy に近い形）。`Bff::discover` に `Storage::Cookie` を渡すだけです。
+A small app that does not want a database can encrypt the session into cookies. This is close to the next-auth JWT strategy. Pass `Storage::Cookie` to `Bff::discover`.
 
 ```rust
 use rp_bff::{Bff, CookieKeys, Storage};
 
-// 32 バイトの鍵を base64 で。鍵の更新は、新しい鍵を先頭にして古い鍵を後ろに足す。
+// A 32-byte key in base64. To rotate, put the new key first and the old keys after it.
 let keys = CookieKeys::from_base64(&std::env::var("COOKIE_KEY")?, [])?;
 let bff = Bff::discover(config, Storage::Cookie(keys)).await?;
 ```
 
-トレードオフ（ログアウトしても盗まれた Cookie が期限まで通る、鍵が漏れると誰のセッションでも作れる、Cookie が大きくなる）は [docs/sessions.md](docs/sessions.md) にあります。`session_ttl` を短くしてください。
+[docs/sessions.md](docs/sessions.md) lists the tradeoffs. A stolen cookie keeps working until it expires, even after logout. A leaked key lets anyone create a session for any user. The cookies get large. Keep `session_ttl` short.
 
-## 例
+## Example
 
-[examples/app](examples/app) は、アプリに組み込む形をひとまとめにした例です。自前の `AppState`（`FromRef<AppState> for Bff`）、ログインの有無で変わる HTML のページ（`/`）、`AuthSession` の後ろの JSON API（`/api/me`、`/api/notes`）、書き込み route の CSRF 対策（`Sec-Fetch-Site` と `Origin` の確認）を含みます。
+[examples/app](examples/app) shows the whole integration in one app. It has its own `AppState` (`FromRef<AppState> for Bff`), an HTML page (`/`) that changes with the login state, JSON APIs behind `AuthSession` (`/api/me`, `/api/notes`), and CSRF protection on the write route (it checks `Sec-Fetch-Site` and `Origin`).
 
 ```bash
 ISSUER=https://auth.example.com CLIENT_ID=app CLIENT_SECRET=secret \
@@ -104,10 +106,27 @@ REDIRECT_URI=http://localhost:8080/auth/callback PORT=8080 \
   cargo run --features dynamodb,postgres --example app
 ```
 
-`http://localhost:8080/` を開いてログインします。issuer と URI は https が必須で、http は loopback のホストだけ受けます。
+Open `http://localhost:8080/` and log in. The issuer and the URIs must use https. Plain http is accepted only for a loopback host.
 
-DB が要るかどうかは、動かすプロセスの数で決まります。1 プロセスなら `MemoryStore` で足り、再起動でセッションが消えるだけです。複数のプロセスで動かすなら、ログインを始めたプロセスと終えるプロセスが別になりうるので、共有の store が要ります。例は `STORE=memory`（既定）、`dynamodb`、`postgres` を選べます。例は両方の feature が要るので、`--features dynamodb,postgres` を付けて動かします。DynamoDB Local や Postgres で 2 プロセスを動かす手順は [examples/app/main.rs](examples/app/main.rs) の冒頭にあります。
+Whether you need a database depends on how many processes you run. With one process, `MemoryStore` is enough, and a restart only loses the sessions. With several processes, the process that starts a login may not be the one that finishes it, so you need a shared store. The example takes `STORE=memory` (the default), `dynamodb`, or `postgres`. The example needs both features, so run it with `--features dynamodb,postgres`. The top of [examples/app/main.rs](examples/app/main.rs) shows how to run 2 processes against DynamoDB Local or Postgres.
 
-## 本物の OP での確認
+## Testing against a real OP
 
-`e2e/run.sh basic`（または `post`）で、例のアプリを [oidc-provider](https://github.com/panva/node-oidc-provider)（OpenID 認定の Node 実装）につなぎ、ログイン、保護された route、callback の再送の拒否、ログアウトまでを通します。Node が要ります。
+`e2e/run.sh basic` (or `post`) connects the example app to [oidc-provider](https://github.com/panva/node-oidc-provider), an OpenID Certified Node implementation. It runs a login, a protected route, the rejection of a replayed callback, and a logout. It needs Node.
+
+## Property tests and fuzzing
+
+Property tests ([tests/properties.rs](tests/properties.rs)), a stateful model of the login flow ([tests/flow_model.rs](tests/flow_model.rs)) and cargo-fuzz targets ([fuzz/](fuzz/)) check the pure parts of the crate and the login flow. They call `rp_bff::internals` (cargo feature `internals`, off by default and not a stable API) and share the invariants in [tests/invariants/mod.rs](tests/invariants/mod.rs):
+
+- `return_to` always names a path on this site.
+- The `Cookie` header is read the way a browser stores it.
+- A damaged, replayed or foreign sealed cookie never opens.
+- The session chunks always read back what was written.
+- `/auth/login` drops each bad or repeated parameter on its own, and the `auth_time` check matches its rules for every input.
+- A login finishes only in the browser that started it, only once, and only if the OP's `auth_time` satisfies the `prompt=login` or `max_age` it asked for.
+
+`cargo test --features internals` runs the properties and the flow model. `cargo +nightly fuzz run <target>` runs a fuzz target. CI runs each target for 60 seconds.
+
+## Formal verification
+
+The security-critical pure logic is modelled and proved in Lean 4 ([formal/](formal/)): `ReturnTo::parse` yields only a printable ASCII path on this site, the `Cookie` header reader names the session cookie only in its exact `__Host-` spelling, and a sealed session split over cookies reads back what was written. A design-level model shows that a login yields at most one session when `take_login` is atomic, and that it can yield two when it is not. `tests/lean_model.rs` runs the Rust functions and the models on the same generated inputs and fails on any difference. Run `cd formal && lake build` to check the proofs. [formal/README.md](formal/README.md) says what is and is not covered.

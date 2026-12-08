@@ -8,10 +8,11 @@ use openidconnect::{
     OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, ProviderMetadata, RedirectUrl, Scope,
     SignatureVerificationError, TokenResponse,
     core::{
-        CoreAuthDisplay, CoreClaimName, CoreClaimType, CoreClient, CoreClientAuthMethod,
-        CoreGrantType, CoreIdToken, CoreIdTokenClaims, CoreJsonWebKey, CoreJsonWebKeySet,
-        CoreJweContentEncryptionAlgorithm, CoreJweKeyManagementAlgorithm, CoreJwsSigningAlgorithm,
-        CoreResponseMode, CoreResponseType, CoreSubjectIdentifierType, CoreTokenType,
+        CoreAuthDisplay, CoreAuthPrompt, CoreClaimName, CoreClaimType, CoreClient,
+        CoreClientAuthMethod, CoreGrantType, CoreIdToken, CoreIdTokenClaims, CoreJsonWebKey,
+        CoreJsonWebKeySet, CoreJweContentEncryptionAlgorithm, CoreJweKeyManagementAlgorithm,
+        CoreJwsSigningAlgorithm, CoreResponseMode, CoreResponseType, CoreSubjectIdentifierType,
+        CoreTokenType,
     },
     reqwest,
 };
@@ -20,6 +21,7 @@ use url::Url;
 
 use crate::{
     config::{ClientAuth, Config, is_secure},
+    reauth::{Prompt, Reauth},
     session::{LoginState, UnixMillis},
 };
 
@@ -188,10 +190,10 @@ impl Provider {
         self.end_session_endpoint.as_ref()
     }
 
-    pub fn authorize(&self, state: &LoginState) -> Authorization {
+    pub fn authorize(&self, state: &LoginState, reauth: &Reauth) -> Authorization {
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
         let state = CsrfToken::new(state.as_str().to_owned());
-        let (url, _, nonce) = self
+        let mut request = self
             .client
             .authorize_url(
                 AuthenticationFlow::<CoreResponseType>::AuthorizationCode,
@@ -199,8 +201,18 @@ impl Provider {
                 Nonce::new_random,
             )
             .add_scopes(self.scopes.iter().cloned())
-            .set_pkce_challenge(challenge)
-            .url();
+            .set_pkce_challenge(challenge);
+        if let Some(prompt) = reauth.prompt {
+            request = request.add_prompt(match prompt {
+                Prompt::Login => CoreAuthPrompt::Login,
+                Prompt::Consent => CoreAuthPrompt::Consent,
+                Prompt::SelectAccount => CoreAuthPrompt::SelectAccount,
+            });
+        }
+        if let Some(max_age) = reauth.wire_max_age() {
+            request = request.set_max_age(Duration::from_secs(max_age.secs().into()));
+        }
+        let (url, _, nonce) = request.url();
         Authorization {
             url,
             nonce: nonce.secret().clone(),

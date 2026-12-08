@@ -1,0 +1,61 @@
+[package]
+name = "rp-bff-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+rp-bff = { path = "..", features = ["internals"] }
+serde_json = "1"
+base64 = "0.22"
+url = "2"
+
+# Not part of the root build.
+[workspace]
+
+[[bin]]
+name = "cookie_header"
+path = "fuzz_targets/cookie_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "return_to"
+path = "fuzz_targets/return_to.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "login_ticket"
+path = "fuzz_targets/login_ticket.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "open_sealed"
+path = "fuzz_targets/open_sealed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session_chunks"
+path = "fuzz_targets/session_chunks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "login_query"
+path = "fuzz_targets/login_query.rs"
+test = false
+doc = false
+bench = false

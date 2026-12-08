@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# docs/security.md が証拠として引くテストが、実在して回っているかを確かめる。
+# Checks that the tests docs/security.md cites as evidence exist and run.
 #
-# - `src/<path>.rs::<name>` と `tests/<file>.rs::<name>` の形で引いたテストは、
-#   `cargo test -- --list` に出なければならない（both_modes のテストは
-#   `<name>::store` と `<name>::cookie` のどちらでもよい）
-# - 「未達」の行で引いたテストは #[ignore] でなければならず、それ以外の行で
-#   引いたテストは #[ignore] であってはならない
-# - #[ignore] のテストは、どれも「未達」の行で引かれていなければならない
-# - 表の行は、テストを引くか、`N/A:` か `未対応:` で理由を書かなければならない
+# - A test cited as `src/<path>.rs::<name>` or `tests/<file>.rs::<name>` must
+#   appear in `cargo test -- --list` (for a both_modes test, either
+#   `<name>::store` or `<name>::cookie` is enough).
+# - A test cited in a `Gap:` row must be #[ignore]. A test cited in any other
+#   row must not be #[ignore].
+# - Every #[ignore] test must be cited in a `Gap:` row.
+# - Every table row must cite a test, or give a reason with `N/A:` or
+#   `Not supported:`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -15,7 +16,7 @@ doc=docs/security.md
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-# `<target>\t<test name>` を 1 行ずつ。<target> は `src` か `tests/<file>.rs`。
+# Prints `<target>\t<test name>`, one per line. <target> is `src` or `tests/<file>.rs`.
 list_tests() {
   cargo test -- --list "$@" 2>&1 | awk '
     /Running unittests src\/lib.rs/ { target = "src"; next }
@@ -26,9 +27,9 @@ list_tests() {
 }
 list_tests >"$tmp/all"
 list_tests --ignored >"$tmp/ignored"
-[ -s "$tmp/all" ] || { echo "cargo test -- --list がテストを 1 つも出さなかった" >&2; exit 1; }
+[ -s "$tmp/all" ] || { echo "cargo test -- --list listed no tests" >&2; exit 1; }
 
-# 引いたテストを、--list の名前の正規表現に直す。
+# Turns a cited test into a regex over the names --list prints.
 pattern() {
   local path=$1 name=$2
   case $path in
@@ -50,41 +51,41 @@ pattern() {
 errors=0
 fail() { echo "$doc: $*" >&2; errors=$((errors + 1)); }
 
-grep -n '^|' "$doc" | grep -v '^[0-9]*:| *要件 *|' | grep -v '^[0-9]*:|[- |]*$' >"$tmp/rows" || true
-[ -s "$tmp/rows" ] || fail "表の行が無い"
+grep -n '^|' "$doc" | grep -v '^[0-9]*:| *Requirement *|' | grep -v '^[0-9]*:|[- |]*$' >"$tmp/rows" || true
+[ -s "$tmp/rows" ] || fail "no table rows"
 
 : >"$tmp/gap-cited"
 while IFS= read -r row; do
   line=${row%%:*}
   cites=$(grep -oE '`(src|tests)/[a-z_/]+\.rs::[a-z0-9_]+`' <<<"$row" | tr -d '`' || true)
   if [ -z "$cites" ]; then
-    grep -qE 'N/A:|未対応:' <<<"$row" || fail "$line 行目: テストも N/A: も 未対応: も無い"
+    grep -qE 'N/A:|Not supported:' <<<"$row" || fail "line $line: no test, no N/A:, and no Not supported:"
     continue
   fi
   gap=false
-  grep -q '未達' <<<"$row" && gap=true
+  grep -q 'Gap:' <<<"$row" && gap=true
   for cite in $cites; do
     path=${cite%%::*}
     name=${cite#*::}
     re=$(pattern "$path" "$name")
     if ! grep -qE "$re" "$tmp/all"; then
-      fail "$line 行目: $cite というテストが無い"
+      fail "line $line: no test named $cite"
     elif $gap; then
-      grep -qE "$re" "$tmp/ignored" || fail "$line 行目: 未達の行の $cite が #[ignore] でない（直ったなら行を書き直す）"
+      grep -qE "$re" "$tmp/ignored" || fail "line $line: $cite is in a Gap: row but is not #[ignore] (if it is fixed, rewrite the row)"
       grep -E "$re" "$tmp/ignored" >>"$tmp/gap-cited"
     elif grep -qE "$re" "$tmp/ignored"; then
-      fail "$line 行目: $cite は #[ignore] なので証拠にならない"
+      fail "line $line: $cite is #[ignore], so it is not evidence"
     fi
   done
 done <"$tmp/rows"
 
 while IFS= read -r ignored; do
-  grep -qxF "$ignored" "$tmp/gap-cited" || fail "#[ignore] の ${ignored/$'\t'/::} を引く未達の行が無い"
+  grep -qxF "$ignored" "$tmp/gap-cited" || fail "no Gap: row cites the #[ignore] test ${ignored/$'\t'/::}"
 done <"$tmp/ignored"
 
 rows=$(wc -l <"$tmp/rows" | tr -d ' ')
 if [ "$errors" -gt 0 ]; then
-  echo "$errors 件の問題（表は $rows 行）" >&2
+  echo "problems found: $errors ($rows table rows)" >&2
   exit 1
 fi
-echo "ok: $rows 行、引いたテストはすべて実在する"
+echo "ok: $rows rows, every cited test exists"

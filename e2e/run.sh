@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# examples/app を node oidc-provider につなぎ、ログインからログアウトまでを通す。
+# Connects examples/app to node oidc-provider and runs a login through to a logout.
 #   e2e/run.sh [basic|post] [memory|dynamodb|postgres|cookie]
-# dynamodb は DynamoDB Local（http://localhost:8000）、postgres は DATABASE_URL
-# （既定 postgres://postgres:pw@localhost:5433/postgres）を使う。memory 以外では
-# 2 台目を :3001 に立て、同じセッションが見えることも確かめる。
+# dynamodb uses DynamoDB Local (http://localhost:8000). postgres uses DATABASE_URL
+# (default postgres://postgres:pw@localhost:5433/postgres). For every store except
+# memory, a second instance starts on :3001 and the script checks that it sees the
+# same session.
 set -euo pipefail
 cd "$(dirname "$0")"
 auth="${1:-basic}"
@@ -30,7 +31,8 @@ esac
 
 AUTH_METHOD="client_secret_$auth" node op.mjs > op.log 2>&1 & pids=$!
 trap 'kill $pids 2>/dev/null' EXIT
-sleep 1
+# oidc-provider can take several seconds to start; wait for its discovery.
+for _ in $(seq 150); do curl -sf -o /dev/null http://localhost:4000/.well-known/openid-configuration && break; sleep 0.2; done
 start_rp() {
   PORT="$1" REDIRECT_URI="http://localhost:$1/auth/callback" \
     POST_LOGOUT_REDIRECT_URI="http://localhost:$1/" \

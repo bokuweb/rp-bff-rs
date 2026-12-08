@@ -1,41 +1,41 @@
-# セッションの持ち方と store
+# Session storage and stores
 
-rp-bff では、セッションの置き場所を 2 つから選べます。サーバー側の store に置く場合は、store の実装も選べます。
+rp-bff offers two places to keep the session. If you keep it in a server-side store, you also choose the store implementation.
 
-| | `Storage::Store`（サーバー側の store） | `Storage::Cookie`（暗号化した Cookie） |
+| | `Storage::Store` (server-side store) | `Storage::Cookie` (encrypted cookie) |
 |---|---|---|
-| Cookie の中身 | 乱数のセッション ID だけ | セッションそのもの（ID token、access token、claims）を AES-256-GCM で暗号化したもの |
-| DB | 要る（1 プロセスなら `MemoryStore` で足りる） | 要らない |
-| 複数台で動かす | 共有の store が要る | そのまま動く |
-| ログアウト・無効化 | store から消せば、その場で止まる | ブラウザの Cookie を消すだけ。盗まれた Cookie は期限まで使える |
-| 鍵が漏れたとき | 鍵は無い。なりすますには store に入る必要がある | 鍵を知っていれば、誰のセッションでも作れる |
-| token の置き場所 | サーバーだけ | ブラウザ（暗号化され、`HttpOnly`） |
-| Cookie の大きさ | 小さい | 大きい（数 KB）。4 KB を超えたら分割して送る |
-| 近い実装 | fraim-auth の design.md（DynamoDB にセッション、Cookie は ID だけ） | next-auth の `session.strategy: "jwt"`（marketplace が使っている形） |
+| cookie contents | a random session ID only | the session itself (ID token, access token, claims), encrypted with AES-256-GCM |
+| database | needed (`MemoryStore` is enough for one process) | not needed |
+| several instances | needs a shared store | works as is |
+| logout and revocation | deleting from the store stops the session at once | only deletes the browser's cookie. A stolen cookie works until it expires. |
+| if the key leaks | there is no key. Impersonation needs access to the store. | anyone with the key can create a session for any user |
+| where tokens live | the server only | the browser (encrypted, `HttpOnly`) |
+| cookie size | small | large (several KB). Above 4 KB it is split across cookies. |
+| similar implementation | fraim-auth's design.md (sessions in DynamoDB, the cookie holds only an ID) | next-auth's `session.strategy: "jwt"` (what marketplace uses) |
 
-**既定は `Storage::Store` です。** fraim-auth の design.md もこの形です。`Storage::Cookie` は、DB を持ちたくない小さなアプリ向けの選択肢です。
+**The default is `Storage::Store`.** fraim-auth's design.md uses the same shape. `Storage::Cookie` is an option for small apps that do not want a database.
 
-## `Storage::Cookie` を選ぶとき
+## When you choose `Storage::Cookie`
 
-- `session_ttl` を短くする（例：1 時間）。既定の 8 時間のままだと、盗まれた Cookie や無効にしたユーザーが、その間ずっと通る
-- 権限の強い操作の前には、アプリの側でユーザーの状態を確かめる（Cognito の `AdminGetUser` など）
-- 鍵は 32 バイトの乱数にし、secret の置き場所（Secrets Manager など）で管理する。鍵の更新は `CookieKeys::new(新しい鍵, [古い鍵])` で行う。暗号化は新しい鍵だけで行い、復号は両方で試す。古い鍵は `session_ttl` が過ぎてから外す
-- ログインの途中の情報（`nonce`、PKCE の verifier、`return_to`）も、暗号化した login Cookie に入れる。callback ではその Cookie を消すので、同じ callback はもう通らない。store の「1 回限り」の代わりに、OP の code が 1 回限りであることと PKCE に頼る
+- Make `session_ttl` short, for example 1 hour. With the default of 8 hours, a stolen cookie or a revoked user keeps getting through for all that time.
+- Before a high-privilege operation, have the app check the user's status (for example with Cognito's `AdminGetUser`).
+- Make the key 32 random bytes and manage it in a secret store such as Secrets Manager. Rotate keys with `CookieKeys::new(new_key, [old_key])`. Encryption uses only the new key, and decryption tries both. Remove the old key after `session_ttl` has passed.
+- The in-progress login data (`nonce`, the PKCE verifier, `return_to`) also goes into an encrypted login cookie. The callback deletes that cookie, so the same callback does not pass again. In place of the store's "use once", this mode relies on the OP's code working only once, and on PKCE.
 
-暗号化では、Cookie の名前、issuer、client_id を AAD（追加認証データ）に入れます。login Cookie の中身を session Cookie に差し替えても、復号が失敗します。同じ鍵を共有する別の環境（issuer か client_id が違う）の Cookie も開けません。分割した session Cookie（`__Host-bff-sess.0`、`.1`、…）は 1 つの Cookie として扱い、名前の部分は番号を除いた `__Host-bff-sess` です。
+The encryption puts the cookie name, the issuer, and the client_id in the AAD (additional authenticated data). If someone swaps the contents of a login cookie into the session cookie, decryption fails. A cookie from another environment that shares the key (a different issuer or client_id) does not open either. The split session cookies (`__Host-bff-sess.0`, `.1`, and so on) count as one cookie, and the name part of the AAD is `__Host-bff-sess` without the number.
 
-session Cookie は最大 4 個（約 15 KB）までで、超えるとログインが失敗します。プロキシはリクエストヘッダー全体を 8〜16 KB ほどで切ることが多いので、セッションは小さく保ってください（scope を絞る、claims を増やさない）。`.0` の先頭に chunk の個数（`<n>.`）を入れてあるので、読むときは先頭から n 個だけを結合し、それより上の chunk は無視します。ログインが同時に 2 つ終わっても、片方の古い上位 chunk が混ざって読めなくなることはありません。
+A session can use at most 4 session cookies (about 15 KB). A larger session fails the login. Proxies often cut the whole request header at around 8 to 16 KB, so keep the session small: narrow the scopes and do not add claims. The head of `.0` holds the chunk count (`<n>.`), so a read joins only the first n chunks and ignores chunks above them. When two logins finish at the same time, stale higher chunks from one of them cannot get mixed in and make the session unreadable.
 
-## store の選び方（`Storage::Store`）
+## Choosing a store (`Storage::Store`)
 
-| store | feature | 向いている場面 | 期限切れの掃除 |
+| store | feature | fits | cleaning up expired entries |
 |---|---|---|---|
-| `MemoryStore` | 既定 | 開発、テスト、1 プロセスの本番 | 増えたときに自動で掃除する |
-| `DynamoStore` | `dynamodb` | AWS で複数台（Lambda、App Runner など） | DynamoDB の TTL（`ttl` 属性）。削除は遅れるが、期限は crate が確かめる |
-| `PostgresStore` | `postgres` | すでに Postgres がある | `delete_expired()` を定期的に呼ぶ |
+| `MemoryStore` | default | development, tests, production with a single process | cleans up on its own as it grows |
+| `DynamoStore` | `dynamodb` | several instances on AWS (Lambda, App Runner, and similar) | DynamoDB TTL (the `ttl` attribute). Deletion runs late, but the crate checks expiry itself. |
+| `PostgresStore` | `postgres` | you already run Postgres | call `delete_expired()` on a schedule |
 
-1 つの store を、issuer か client_id が違う RP で共有できます。セッションとログインには作った RP の issuer と client_id が入っていて、ほかの RP のものは無いものとして扱います。
+RPs with different issuers or client_ids can share one store. Sessions and logins record the issuer and client_id of the RP that created them, and an RP treats the other RPs' entries as missing.
 
-どの store も、`take_login` を「読んで消す」を不可分に行います（DynamoDB は `DeleteItem` の `ReturnValues=ALL_OLD`、Postgres は `DELETE … RETURNING`）。callback の使い回しを止めているのは、この不可分さです。自分で store を書くときも、ここだけは守ってください。
+Every store runs `take_login` as one atomic read-and-delete (DynamoDB uses `DeleteItem` with `ReturnValues=ALL_OLD`, Postgres uses `DELETE … RETURNING`). This atomicity is what stops a callback from being reused. If you write your own store, keep this property.
 
-ほかの DB（Redis など）を使いたいときは、`SessionStore` を実装します。同梱の store と同じ挙動になっているかは、`tests/store_conformance.rs` のテストを、その store に向けて回せば確かめられます。
+To use another database, such as Redis, implement `SessionStore`. Run the tests in `tests/store_conformance.rs` against your store to check that it behaves like the bundled ones.

@@ -258,8 +258,10 @@ pub struct PendingLogin {
     /// deploy) asked for nothing.
     #[serde(default)]
     pub reauth: Reauth,
-    /// When the login began. `prompt=login` needs an `auth_time` after it.
-    /// Absent (the epoch) only in a login that asked for nothing.
+    /// When the login began, before the OP could issue a code for it.
+    /// `prompt=login` needs an `auth_time` after it, and the session the login
+    /// makes takes it as its `created_at`. Absent (the epoch) in a login stored
+    /// by a version that did not keep it, which then asked for nothing.
     #[serde(default)]
     pub started_at: UnixMillis,
 }
@@ -296,10 +298,12 @@ pub struct Session {
     /// it, and in one the OP gave no `sid`.
     #[serde(default)]
     pub op_sid: Option<String>,
-    /// When the callback made this session. A logout marker for the user's
-    /// `sub` ends only the sessions made no later than it. Absent (the epoch,
-    /// older than any marker) in a session stored by a version that did not
-    /// keep it.
+    /// When the login that made this session started (its
+    /// [`PendingLogin::started_at`]), on the RP's clock. A logout marker for
+    /// the user's `sub` ends the sessions whose login started no later than
+    /// it, so a login the OP ended while its code was in flight is ended too.
+    /// Absent (the epoch, older than any marker) in a session stored by a
+    /// version that did not keep it.
     #[serde(default)]
     pub created_at: UnixMillis,
 }

@@ -1725,3 +1725,29 @@ async fn backchannel_a_marker_of_another_client_of_the_same_op_ends_nothing_here
     store.put_logout(&ours, marker).await.unwrap();
     assert!(!alive(&rp, &mut b).await);
 }
+
+// Findings of the adversarial review, each a way an OP-ended session stayed
+// alive.
+
+#[tokio::test]
+async fn backchannel_a_login_in_flight_when_the_op_ends_the_users_sessions_is_ended() {
+    let rp = Rp::start(Opts::backchannel()).await;
+    let mut b = Browser::new();
+    rp.op.set(|op| {
+        op.sub = SUB.to_owned();
+        op.claims_patch = json!({ "sid": null });
+    });
+    // The user authenticated at the OP, and the code is on its way back...
+    let (_, callback) = rp.begin(&mut b, None).await;
+    // ...when the OP ends every session of the user.
+    let out = rp
+        .logout_with(&LogoutSpec::claims(json!({"sub": SUB, "sid": null})))
+        .await;
+    assert_eq!(out.status, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    // The callback lands after the logout. The login began before it, so
+    // the session it makes is one the OP ended.
+    let done = b.get(&callback).await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert!(!alive(&rp, &mut b).await);
+}

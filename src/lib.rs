@@ -342,7 +342,6 @@ impl Bff {
 
         let claims_json = serde_json::to_value(&claims)
             .map_err(|e| Rejection::IdToken(format!("claims are not JSON: {e}")))?;
-        let created_at = UnixMillis::now();
         let session = Session {
             deployment: deployment.clone(),
             sub: claims.subject().as_str().to_owned(),
@@ -350,10 +349,12 @@ impl Bff {
             id_token: tokens.id_token.to_string(),
             access_token: tokens.access_token,
             access_token_expires_at: tokens.access_token_expires_at,
-            expires_at: created_at.after(config.session_ttl),
+            expires_at: UnixMillis::now().after(config.session_ttl),
             auth_time,
             op_sid: provider::id_token_sid(&tokens.id_token),
-            created_at,
+            // The OP can issue the code only after the login started, so a
+            // logout it reports after this instant came after the ID token.
+            created_at: login.started_at,
         };
         let mut cookies = match storage {
             Storage::Store(store) => {

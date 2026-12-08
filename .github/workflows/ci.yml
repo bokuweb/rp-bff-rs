@@ -41,6 +41,8 @@ jobs:
       - run: cargo test --features internals
       # The store conformance tests run against the Postgres and DynamoDB services above.
       - run: cargo test --all-features
+      # docs/security.md cites real tests, and the checker fails on broken citations.
+      - run: scripts/test-check-security-doc.sh
   lean:
     runs-on: ubuntu-latest
     steps:

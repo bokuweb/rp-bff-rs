@@ -10,7 +10,7 @@ How to read the tables:
 - `Accepted limit:` marks a row that meets the requirement in part and accepts the rest, with the reason. Its tests show the accepted behavior.
 - `Gap:` marks a requirement whose test exists but fails. The test is kept out of the default `cargo test` with `#[ignore = "finding: …"]`, and `cargo test --test security -- --ignored` shows it fail.
 
-`scripts/check-security-doc.sh` checks that every cited test exists, that only the tests in `Gap:` rows are `#[ignore]`, and that every `#[ignore]` test appears in a `Gap:` row.
+`scripts/check-security-doc.sh` checks that every cited test exists, that every citation has the exact form `src/<path>.rs::<name>` or `tests/<file>.rs::<name>`, that only the tests in `Gap:` rows are `#[ignore]`, and that every `#[ignore]` test appears in a `Gap:` row. CI runs `scripts/test-check-security-doc.sh`, which runs the checker on this file and on copies with a broken citation, and fails if the checker does not catch each one.
 
 Versions read: RFC 9700, RFC 9207, RFC 7636, RFC 8725, OpenID Connect Core 1.0 (incorporating errata set 2), OpenID Connect Discovery 1.0, OpenID Connect RP-Initiated Logout 1.0, draft-ietf-oauth-browser-based-apps-27, draft-ietf-httpbis-rfc6265bis-22, OWASP ASVS 4.0.3.
 

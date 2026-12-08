@@ -2,23 +2,33 @@
 # Checks that the tests docs/security.md cites as evidence exist and run.
 #
 # - A test cited as `src/<path>.rs::<name>` or `tests/<file>.rs::<name>` must
-#   appear in `cargo test -- --list` (for a both_modes test, either
+#   appear in `cargo test --features internals -- --list` (for a both_modes test, either
 #   `<name>::store` or `<name>::cookie` is enough).
 # - A test cited in a `Gap:` row must be #[ignore]. A test cited in any other
 #   row must not be #[ignore].
 # - Every #[ignore] test must be cited in a `Gap:` row.
 # - Every table row must cite a test, or give a reason with `N/A:` or
 #   `Not supported:`.
+# - Anything in backticks that looks like a citation (`src/...::...` or
+#   `tests/...::...`) must be one in the exact form above. A misspelled
+#   citation fails rather than being skipped as ordinary text.
+#
+# SECURITY_DOC names another file to check (scripts/test-check-security-doc.sh
+# uses it to feed broken copies).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-doc=docs/security.md
+doc=${SECURITY_DOC:-docs/security.md}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 # Prints `<target>\t<test name>`, one per line. <target> is `src` or `tests/<file>.rs`.
+# `--color never`: with CARGO_TERM_COLOR=always (CI sets it), escape codes sit
+# inside the `Running` lines and nothing below would match. `--features
+# internals` builds the test targets that need it (tests/properties.rs and
+# others), so they can be cited and their #[ignore]s are seen.
 list_tests() {
-  cargo test -- --list "$@" 2>&1 | awk '
+  cargo test --color never --features internals -- --list "$@" 2>&1 | awk '
     /Running unittests src\/lib.rs/ { target = "src"; next }
     /Running tests\// { match($0, /tests\/[a-z_]+\.rs/); target = substr($0, RSTART, RLENGTH); next }
     /Running|Doc-tests/ { target = ""; next }
@@ -57,7 +67,16 @@ grep -n '^|' "$doc" | grep -v '^[0-9]*:| *Requirement *|' | grep -v '^[0-9]*:|[-
 : >"$tmp/gap-cited"
 while IFS= read -r row; do
   line=${row%%:*}
-  cites=$(grep -oE '`(src|tests)/[a-z_/]+\.rs::[a-z0-9_]+`' <<<"$row" | tr -d '`' || true)
+  spans=$(grep -oE '`(src|tests)/[^`]*::[^`]*`' <<<"$row" | tr -d '`' || true)
+  cites=""
+  while IFS= read -r span; do
+    [ -n "$span" ] || continue
+    if [[ $span =~ ^(src|tests)/[a-z_/]+\.rs::[a-z0-9_]+$ ]]; then
+      cites+="$span"$'\n'
+    else
+      fail "line $line: malformed test citation \`$span\` (want src/<path>.rs::<name> or tests/<file>.rs::<name>, lowercase)"
+    fi
+  done <<<"$spans"
   if [ -z "$cites" ]; then
     grep -qE 'N/A:|Not supported:' <<<"$row" || fail "line $line: no test, no N/A:, and no Not supported:"
     continue

@@ -13,8 +13,9 @@ use async_trait::async_trait;
 use axum::http::StatusCode;
 use common::*;
 use rp_bff::{
-    Bff, ClientAuth, Config, ConfigError, CookieKeys, LoginKey, LogoutKey, LogoutMarker,
-    MemoryStore, PendingLogin, ProviderError, Session, SessionId, SessionStore, StoreError,
+    Bff, ClientAuth, Config, ConfigError, CookieKeys, Deployment, LoginKey, LogoutKey, LogoutKind,
+    LogoutMarker, MemoryStore, PendingLogin, ProviderError, Session, SessionId, SessionStore,
+    StoreError, UnixMillis,
 };
 use serde_json::json;
 
@@ -1691,4 +1692,33 @@ async fn backchannel_ending_a_session_does_not_log_the_user_out_of_the_op() {
         ),
         before
     );
+}
+
+#[tokio::test]
+async fn backchannel_a_marker_of_another_client_of_the_same_op_ends_nothing_here() {
+    // Two RPs of one OP (two client ids) in one store: the key holds the
+    // client id, so a marker written for the other one is not found here.
+    let store = Arc::new(Markers::default());
+    let rp = Rp::start(markers_opts(&store)).await;
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, Some("sid-1")).await;
+    let marker = LogoutMarker {
+        logged_out_at: UnixMillis::now().after(Duration::from_secs(60)),
+        expires_at: UnixMillis::now().after(Duration::from_secs(3600)),
+    };
+    let deployment = |client_id: &str| Deployment {
+        issuer: rp.op.issuer.clone(),
+        client_id: client_id.to_owned(),
+    };
+    for kind_and_value in [(LogoutKind::Sub, SUB), (LogoutKind::Sid, "sid-1")] {
+        let (kind, value) = kind_and_value;
+        let other = LogoutKey::of(&deployment("another-client"), kind, value);
+        store.put_logout(&other, marker).await.unwrap();
+    }
+    assert!(alive(&rp, &mut b).await);
+
+    // The same markers under this client's id end it: the check is live.
+    let ours = LogoutKey::of(&deployment(CLIENT_ID), LogoutKind::Sub, SUB);
+    store.put_logout(&ours, marker).await.unwrap();
+    assert!(!alive(&rp, &mut b).await);
 }

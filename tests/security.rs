@@ -1347,6 +1347,16 @@ async fn backchannel_2_5_the_token_comes_from_a_form_post_with_one_logout_token(
     for (what, ct, body) in [
         ("no content type", None, format!("logout_token={token}")),
         (
+            "a form body labelled text/plain",
+            Some("text/plain"),
+            format!("logout_token={token}"),
+        ),
+        (
+            "a form body labelled JSON",
+            Some("application/json"),
+            format!("logout_token={token}"),
+        ),
+        (
             "a JSON body",
             Some("application/json"),
             json!({"logout_token": token}).to_string(),
@@ -1864,4 +1874,17 @@ async fn backchannel_2_8_success_is_200_with_no_store_and_no_cookie() {
         Some("no-store")
     );
     assert!(out.set_cookies().is_empty());
+}
+
+#[tokio::test]
+async fn backchannel_2_4_a_logout_token_is_not_accepted_as_an_id_token() {
+    // The OP's logout token, shaped as far as it can be like an ID token (it
+    // has no `nonce`, and cannot have one): a login finished with it fails.
+    for patch in [
+        json!({"nonce": null, "events": { BACKCHANNEL_LOGOUT_EVENT: {} }, "sid": "sid-1"}),
+        json!({"nonce": null, "events": { BACKCHANNEL_LOGOUT_EVENT: {} }, "jti": "j"}),
+    ] {
+        let rp = Rp::start(Opts::backchannel()).await;
+        id_token_is_rejected(&rp, |b| b.claims_patch = patch).await;
+    }
 }

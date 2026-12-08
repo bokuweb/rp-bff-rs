@@ -1980,3 +1980,14 @@ async fn backchannel_2_6_the_reason_for_a_refusal_goes_to_the_log_and_nothing_th
     assert!(logged.contains("back-channel logout refused"), "{logged}");
     assert!(!logged.contains("forged line"), "{logged}");
 }
+
+both_modes! {
+async fn backchannel_2_2_without_the_option_there_is_no_endpoint_in_either_mode(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    assert_eq!(rp.login(&mut b, None).await.status, StatusCode::SEE_OTHER);
+    let out = rp.logout_with(&LogoutSpec::default()).await;
+    assert_eq!(out.status, StatusCode::NOT_FOUND);
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::OK);
+}
+}

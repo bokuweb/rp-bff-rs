@@ -261,7 +261,7 @@ fn logout_typ_allowed(typ: &str) -> bool {
 /// non-finite or non-number value is not a time.
 fn numeric_date_millis(value: Option<&serde_json::Value>) -> Option<UnixMillis> {
     let secs = value?.as_f64()?;
-    (secs.is_finite() && secs >= 0.0).then(|| UnixMillis((secs * 1000.0) as u64))
+    (secs.is_finite() && secs >= 0.0).then_some(UnixMillis((secs * 1000.0) as u64))
 }
 
 /// A claim that is absent or a non-empty string. `Err` when it is present and
@@ -287,6 +287,7 @@ fn optional_id<'a>(
 /// - `sub` and/or `sid`: at least one, each a non-empty string when present.
 /// - `events`: an object whose backchannel-logout member is an object.
 /// - `nonce`: absent, even as `null`.
+///
 /// Claims it does not know are ignored (§2.4).
 pub fn check_logout_token(
     typ: Option<&str>,

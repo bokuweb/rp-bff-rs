@@ -7,6 +7,7 @@ This crate makes an axum app an OIDC RP (Relying Party). It works in the BFF (Ba
 - Each login gets its own login cookie (`__Host-bff-login-<first 8 characters of the state>`), so one browser can run several logins at the same time. Logins started at the same moment do not overwrite each other either. Starting a login keeps at most the 3 newest login cookies.
 - The callback checks that the state matches the login cookie, that the login is used only once, the RFC 9207 `iss`, the ID token signature (RS256), and the ID token's `iss`, `aud`, `exp`, and `nonce`.
 - When the OP rotates its keys, the crate fetches the JWKS once more and checks again.
+- Opt in to OpenID Connect Back-Channel Logout 1.0 (RP side), and a logout at the OP, or at another RP, ends the sessions this app holds too ([below](#back-channel-logout)).
 
 It was written to use fraim-auth directly as the OP, but it uses only standard OIDC. The design is in [docs/design.md](docs/design.md). The map from each spec requirement to the tests that show it is in [docs/security.md](docs/security.md), which also says where rp-bff stands on post-quantum cryptography (hybrid ML-KEM key exchange on every outbound TLS connection). rp-bff turns on the rustls `aws_lc_rs` provider. If your app also turns on rustls `ring`, install a process-wide provider at startup, as that section explains.
 
@@ -39,6 +40,7 @@ let app: axum::Router = axum::Router::<Bff>::new()
 | `GET <path of redirect_uri>` | Exchanges the code for tokens, creates a new session, and returns 303 to `return_to`. A failure gets a 400 that does not say why. The reason goes to `tracing`. |
 | `POST /auth/logout` | Deletes the session and returns 303 to the OP's `end_session_endpoint` (RP-Initiated Logout 1.0). It accepts only a POST from the app's own origin (`Sec-Fetch-Site: same-origin`, or `Origin` when that header is missing). Anything else gets 403. |
 | `GET /auth/session` | `{"sub": …, "claims": {…}}`. 401 when there is no session. |
+| `POST /auth/backchannel-logout` | Only with `Config::backchannel_logout(true)`. The OP's logout token (Back-Channel Logout 1.0). 200 once the sessions it names are ended, 400 `{"error":"invalid_request"}` for a token that is not valid. |
 
 If your app has its own state, let `FromRef` extract `Bff` from it.
 
@@ -66,6 +68,22 @@ For a sensitive action, check how recent the login is with `AuthSession::auth_ti
 
 Client authentication is `client_secret_basic` by default. `Config::client_auth(ClientAuth::Post)` switches it to `client_secret_post`.
 
+## Back-Channel Logout
+
+By default an RP session ends only when the browser logs out through `POST /auth/logout`, or when `session_ttl` runs out. When the user's session ends at the OP (a logout at the OP, a logout at another RP, an admin revoking it), the sessions here would keep working. [Back-Channel Logout 1.0](https://openid.net/specs/openid-connect-backchannel-1_0.html) lets the OP tell the RP. It is off by default.
+
+```rust
+let config = Config::new(/* … */)?.backchannel_logout(true);
+```
+
+Register `https://app.example.com/auth/backchannel-logout` at the OP as the client's `backchannel_logout_uri`, and, if the OP offers it, turn on `backchannel_logout_session_required` so every ID token carries a `sid`.
+
+- It needs a session store. `Bff::discover` refuses `Storage::Cookie`, because a session sealed in the browser's cookie cannot be ended from the server ([docs/sessions.md](docs/sessions.md)).
+- The token must be signed by the OP's key (RS256, from the discovery JWKS) and meet every rule of §2.6. Any failure is a bare 400 and the reason goes to `tracing`. A `kid` the cached JWKS lacks makes the RP fetch the JWKS, at most once a minute for this route, because anyone can post to it.
+- A token with a `sid` ends the one session of the OP that `sid` names (the ID token's `sid` is kept in the session). A token with only a `sub` ends every session of that user in this deployment (issuer and client id; deployments that share a store do not touch each other). With both, the `sid` wins.
+- Nothing is searched for or deleted. The token writes a marker in the store, and every read of a session checks its markers (one extra store call per request, made only when the feature is on). A `sub` marker ends only the sessions made before it, so signing in again after the logout works. A dead session is a missing one: 401 from `AuthSession`.
+- A repeated or replayed token writes the marker again and can only log the user out again; there is no `jti` store (§2.6 makes the check optional).
+
 ## Stores
 
 The crate ships 3 stores.
@@ -80,7 +98,7 @@ The crate ships 3 stores.
 rp-bff = { version = "0.1", features = ["dynamodb"] } # or "postgres"
 ```
 
-Every store runs `take_login` as one atomic read-and-delete. Rejecting a reused code depends on this. The crate checks expiry itself through `expires_at`, so a store's TTL only needs to clean up. To use another database, implement `SessionStore`. The `conformance` test in `tests/store_conformance.rs` checks that your store behaves like the bundled ones. [docs/sessions.md](docs/sessions.md) explains how to choose.
+Every store runs `take_login` as one atomic read-and-delete. Rejecting a reused code depends on this. With Back-Channel Logout on, `get_logouts` must also see every `put_logout` that has returned, on any instance (DynamoDB reads with `ConsistentRead`, Postgres is one `SELECT`). The crate checks expiry itself through `expires_at`, so a store's TTL only needs to clean up. To use another database, implement `SessionStore`. The `conformance` test in `tests/store_conformance.rs` checks that your store behaves like the bundled ones. [docs/sessions.md](docs/sessions.md) explains how to choose.
 
 ## Sessions in cookies
 
@@ -112,7 +130,7 @@ Whether you need a database depends on how many processes you run. With one proc
 
 ## Testing against a real OP
 
-`e2e/run.sh basic` (or `post`) connects the example app to [oidc-provider](https://github.com/panva/node-oidc-provider), an OpenID Certified Node implementation. It runs a login, a protected route, the rejection of a replayed callback, and a logout. It needs Node.
+`e2e/run.sh basic` (or `post`) connects the example app to [oidc-provider](https://github.com/panva/node-oidc-provider), an OpenID Certified Node implementation. It runs a login, a protected route, the rejection of a replayed callback, and a logout. With a store (not `cookie`) it also ends a session at the OP's own end-session page and checks that the RP, and the second instance on a shared store, drop that session and keep the user's other one. It needs Node.
 
 ## Property tests and fuzzing
 
@@ -124,6 +142,7 @@ Property tests ([tests/properties.rs](tests/properties.rs)), a stateful model of
 - The session chunks always read back what was written.
 - `/auth/login` drops each bad or repeated parameter on its own, and the `auth_time` check matches its rules for every input.
 - A login finishes only in the browser that started it, only once, and only if the OP's `auth_time` satisfies the `prompt=login` or `max_age` it asked for.
+- A Back-Channel Logout token is accepted only when every rule of §2.6 holds, for any JSON claims, and ends the session its `sid` names or, with none, its user's.
 
 `cargo test --features internals` runs the properties and the flow model. `cargo +nightly fuzz run <target>` runs a fuzz target. CI runs each target for 60 seconds.
 

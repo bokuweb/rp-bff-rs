@@ -25,6 +25,7 @@ use url::Url;
 
 use crate::{
     config::{ClientAuth, Config, is_secure},
+    flow,
     reauth::{Prompt, Reauth},
     session::{LoginState, UnixMillis},
 };
@@ -328,14 +329,11 @@ impl Provider {
     }
 }
 
-/// OIDC Core 3.1.3.7 steps 4 and 5, which openidconnect leaves out: `azp`,
-/// when present, must be this client, and must be present when `aud` has
-/// several values. Extra audiences are refused before this (none is trusted).
 fn check_azp(audiences: &[&str], azp: Option<&str>, client_id: &str) -> Result<(), ProviderError> {
-    match azp {
-        Some(azp) if azp == client_id => Ok(()),
-        None if audiences.len() <= 1 => Ok(()),
-        other => Err(ProviderError::Azp(other.map(str::to_owned))),
+    if flow::azp_ok(audiences, azp, client_id) {
+        Ok(())
+    } else {
+        Err(ProviderError::Azp(azp.map(str::to_owned)))
     }
 }
 

@@ -7,7 +7,7 @@ use subtle::ConstantTimeEq;
 
 use crate::{
     reauth::{Prompt, Reauth},
-    session::{PendingLogin, Session, UnixMillis},
+    session::{Deployment, LogoutKey, LogoutKind, LogoutMarker, PendingLogin, Session, UnixMillis},
 };
 
 /// The query string of the authorization response.
@@ -169,6 +169,248 @@ pub fn check_auth_time(
     Ok(())
 }
 
+/// OIDC Core 3.1.3.7 steps 4 and 5, which `openidconnect` leaves out: `azp`,
+/// when present, must be this client, and must be present when `aud` has
+/// several values. Extra audiences are refused before this (none is trusted).
+pub fn azp_ok(audiences: &[&str], azp: Option<&str>, client_id: &str) -> bool {
+    match azp {
+        Some(azp) => azp == client_id,
+        None => audiences.len() <= 1,
+    }
+}
+
+/// The event a Back-Channel Logout token carries in `events`.
+pub const BACKCHANNEL_LOGOUT_EVENT: &str = "http://schemas.openid.net/event/backchannel-logout";
+
+/// What a Back-Channel Logout token asks to end: the one OP session its `sid`
+/// names, or, when it has no `sid`, every session of its `sub`. With both, the
+/// `sid` wins: it names the session that ended (§2.7 asks to locate "the
+/// session(s) identified by the iss and sub Claims and/or the sid Claim"), and
+/// ending all of the user's sessions for one of them ending would log the user
+/// out of sessions the OP still holds.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LogoutTarget {
+    Sid(String),
+    Sub(String),
+}
+
+impl LogoutTarget {
+    pub fn key(&self, deployment: &Deployment) -> LogoutKey {
+        match self {
+            Self::Sid(sid) => LogoutKey::of(deployment, LogoutKind::Sid, sid),
+            Self::Sub(sub) => LogoutKey::of(deployment, LogoutKind::Sub, sub),
+        }
+    }
+}
+
+/// Why a logout token was refused. The OP gets the same 400 whatever it was;
+/// this is for the log, and holds nothing the sender chose.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LogoutRejection {
+    Typ,
+    NotAnObject,
+    Iss,
+    Aud,
+    Azp,
+    Iat,
+    Exp,
+    Expired,
+    Sub,
+    Sid,
+    NoSubOrSid,
+    Events,
+    Event,
+    Nonce,
+}
+
+impl fmt::Display for LogoutRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Typ => "the JOSE typ is not a logout token's or a plain JWT's",
+            Self::NotAnObject => "the claims are not a JSON object",
+            Self::Iss => "iss is missing or is not the issuer",
+            Self::Aud => "aud is missing, is not a string or strings, or names another audience",
+            Self::Azp => "azp is not this client, or is missing while aud has several values",
+            Self::Iat => "iat is missing or is not a time",
+            Self::Exp => "exp is missing or is not a time",
+            Self::Expired => "the token has expired",
+            Self::Sub => "sub is present but is not a non-empty string",
+            Self::Sid => "sid is present but is not a non-empty string",
+            Self::NoSubOrSid => "the token has neither sub nor sid",
+            Self::Events => "events is missing or is not an object",
+            Self::Event => "events has no backchannel-logout member, or its value is not an object",
+            Self::Nonce => "a logout token must not carry a nonce",
+        })
+    }
+}
+
+/// `typ` is optional, and a logout token should say `logout+jwt` (RFC 8725
+/// 3.11), but §4.1 warns that requiring it breaks most deployments, so a plain
+/// `JWT` passes too. A media type compares without regard to case and may leave
+/// off `application/` (RFC 7515 4.1.9). Any other type is another kind of
+/// token.
+fn logout_typ_allowed(typ: &str) -> bool {
+    let typ = typ.to_ascii_lowercase();
+    matches!(
+        typ.strip_prefix("application/").unwrap_or(&typ),
+        "logout+jwt" | "jwt"
+    )
+}
+
+/// A JWT `NumericDate` as milliseconds. Fractions are fine; a negative,
+/// non-finite or non-number value is not a time.
+fn numeric_date_millis(value: Option<&serde_json::Value>) -> Option<UnixMillis> {
+    let secs = value?.as_f64()?;
+    (secs.is_finite() && secs >= 0.0).then(|| UnixMillis((secs * 1000.0) as u64))
+}
+
+/// A claim that is absent or a non-empty string. `Err` when it is present and
+/// anything else: the token is malformed, not merely lacking it.
+fn optional_id<'a>(
+    claims: &'a serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Result<Option<&'a str>, ()> {
+    match claims.get(name) {
+        None => Ok(None),
+        Some(serde_json::Value::String(s)) if !s.is_empty() => Ok(Some(s)),
+        Some(_) => Err(()),
+    }
+}
+
+/// Back-Channel Logout 1.0 §2.6, after the signature: the rules on a token's
+/// header `typ` and claims. `claims` is whatever JSON the signed payload held.
+/// - `typ`: absent, or a logout token's or a plain JWT's.
+/// - `iss`: exactly the issuer. `aud`: this client and nobody else (as for ID
+///   tokens, no other audience is trusted), with `azp` as for ID tokens.
+/// - `iat` and `exp`: present times, and `exp` not passed (the ID token rule:
+///   expired from the instant it is reached).
+/// - `sub` and/or `sid`: at least one, each a non-empty string when present.
+/// - `events`: an object whose backchannel-logout member is an object.
+/// - `nonce`: absent, even as `null`.
+/// Claims it does not know are ignored (§2.4).
+pub fn check_logout_token(
+    typ: Option<&str>,
+    claims: &serde_json::Value,
+    issuer: &str,
+    client_id: &str,
+    now: UnixMillis,
+) -> Result<LogoutTarget, LogoutRejection> {
+    use LogoutRejection as R;
+    use serde_json::Value;
+
+    if typ.is_some_and(|typ| !logout_typ_allowed(typ)) {
+        return Err(R::Typ);
+    }
+    let claims = claims.as_object().ok_or(R::NotAnObject)?;
+
+    if claims.get("iss").and_then(Value::as_str) != Some(issuer) {
+        return Err(R::Iss);
+    }
+
+    let audiences: Vec<&str> = match claims.get("aud") {
+        Some(Value::String(aud)) => vec![aud],
+        Some(Value::Array(list)) => list
+            .iter()
+            .map(Value::as_str)
+            .collect::<Option<_>>()
+            .ok_or(R::Aud)?,
+        _ => return Err(R::Aud),
+    };
+    if audiences.is_empty() || audiences.iter().any(|aud| *aud != client_id) {
+        return Err(R::Aud);
+    }
+    let azp = match claims.get("azp") {
+        None => None,
+        Some(Value::String(azp)) => Some(azp.as_str()),
+        Some(_) => return Err(R::Azp),
+    };
+    if !azp_ok(&audiences, azp, client_id) {
+        return Err(R::Azp);
+    }
+
+    numeric_date_millis(claims.get("iat")).ok_or(R::Iat)?;
+    let exp = numeric_date_millis(claims.get("exp")).ok_or(R::Exp)?;
+    if exp.has_passed(now) {
+        return Err(R::Expired);
+    }
+
+    let sub = optional_id(claims, "sub").map_err(|()| R::Sub)?;
+    let sid = optional_id(claims, "sid").map_err(|()| R::Sid)?;
+    let target = match (sid, sub) {
+        (Some(sid), _) => LogoutTarget::Sid(sid.to_owned()),
+        (None, Some(sub)) => LogoutTarget::Sub(sub.to_owned()),
+        (None, None) => return Err(R::NoSubOrSid),
+    };
+
+    let events = claims
+        .get("events")
+        .and_then(Value::as_object)
+        .ok_or(R::Events)?;
+    if !events
+        .get(BACKCHANNEL_LOGOUT_EVENT)
+        .is_some_and(Value::is_object)
+    {
+        return Err(R::Event);
+    }
+    if claims.contains_key("nonce") {
+        return Err(R::Nonce);
+    }
+    Ok(target)
+}
+
+/// The markers that bear on one session: the one for its OP `sid`, and the
+/// one for its `sub`. `None` for one that is not there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionMarkers {
+    pub sid: Option<LogoutMarker>,
+    pub sub: Option<LogoutMarker>,
+}
+
+/// The keys to read for a session, `sid` first when it has one: the order
+/// [`SessionMarkers::from_found`] reads them back in.
+pub fn marker_keys(session: &Session) -> Vec<LogoutKey> {
+    let sid = session
+        .op_sid
+        .as_deref()
+        .map(|sid| LogoutKey::of(&session.deployment, LogoutKind::Sid, sid));
+    let sub = LogoutKey::of(&session.deployment, LogoutKind::Sub, &session.sub);
+    sid.into_iter().chain([sub]).collect()
+}
+
+impl SessionMarkers {
+    /// What `get_logouts` returned for [`marker_keys`] of `session`. `None`
+    /// when the store answered with another number of entries than keys: a
+    /// short answer is not "no markers".
+    pub fn from_found(session: &Session, found: &[Option<LogoutMarker>]) -> Option<Self> {
+        match (session.op_sid.is_some(), found) {
+            (true, [sid, sub]) => Some(Self {
+                sid: *sid,
+                sub: *sub,
+            }),
+            (false, [sub]) => Some(Self {
+                sid: None,
+                sub: *sub,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Whether the OP has ended this session (Back-Channel Logout §2.7).
+/// - A `sid` marker ends the session whose `op_sid` it names, whenever the
+///   session was made.
+/// - A `sub` marker ends the user's sessions made no later than it said. A
+///   login after the OP logged the user out starts a session it does not touch.
+///   A session with no `created_at` (the epoch) is older than any marker.
+/// - A marker past its `expires_at` says nothing: every session it could end
+///   has expired too.
+pub fn session_ended(session: &Session, markers: &SessionMarkers, now: UnixMillis) -> bool {
+    let current = |m: Option<LogoutMarker>| m.filter(|m| !m.expires_at.has_passed(now));
+    let by_sid = session.op_sid.is_some() && current(markers.sid).is_some();
+    let by_sub = current(markers.sub).is_some_and(|m| m.logged_out_at >= session.created_at);
+    by_sid || by_sub
+}
+
 /// `POST /auth/logout` goes ahead only for a request from the app's own
 /// origin: `Sec-Fetch-Site: same-origin`, or, from a browser that does not
 /// send it, an `Origin` that is the app's. SameSite=Lax alone lets a sibling
@@ -315,6 +557,426 @@ mod tests {
             accept_login(None, now).unwrap_err(),
             Rejection::UnknownLogin
         );
+    }
+
+    // Back-Channel Logout tokens. One test per rule of §2.6, each changing one
+    // thing in a token that is otherwise accepted.
+
+    const CLIENT: &str = "client";
+    const NOW: UnixMillis = UnixMillis(1_700_000_000_000);
+
+    fn logout_claims() -> serde_json::Value {
+        serde_json::json!({
+            "iss": ISS,
+            "aud": CLIENT,
+            "iat": 1_700_000_000,
+            "exp": 1_700_000_120,
+            "jti": "j1",
+            "sub": "user-1",
+            "sid": "sid-1",
+            "events": { BACKCHANNEL_LOGOUT_EVENT: {} },
+        })
+    }
+
+    /// The default claims with each `(name, value)` set, or removed for `null`.
+    fn logout_with(changes: &[(&str, serde_json::Value)]) -> serde_json::Value {
+        let mut claims = logout_claims();
+        for (name, value) in changes {
+            if value.is_null() {
+                claims.as_object_mut().unwrap().remove(*name);
+            } else {
+                claims[*name] = value.clone();
+            }
+        }
+        claims
+    }
+
+    fn check_logout(
+        typ: Option<&str>,
+        claims: &serde_json::Value,
+    ) -> Result<LogoutTarget, LogoutRejection> {
+        check_logout_token(typ, claims, ISS, CLIENT, NOW)
+    }
+
+    fn refuses(changes: &[(&str, serde_json::Value)], why: LogoutRejection) {
+        assert_eq!(
+            check_logout(None, &logout_with(changes)),
+            Err(why),
+            "{changes:?}"
+        );
+    }
+
+    #[test]
+    fn a_logout_token_that_meets_every_rule_is_accepted() {
+        assert_eq!(
+            check_logout(Some("logout+jwt"), &logout_claims()),
+            Ok(LogoutTarget::Sid("sid-1".into()))
+        );
+    }
+
+    #[test]
+    fn a_logout_token_with_only_a_sub_ends_that_users_sessions() {
+        let claims = logout_with(&[("sid", serde_json::Value::Null)]);
+        assert_eq!(
+            check_logout(None, &claims),
+            Ok(LogoutTarget::Sub("user-1".into()))
+        );
+    }
+
+    #[test]
+    fn a_logout_token_with_only_a_sid_ends_that_session() {
+        let claims = logout_with(&[("sub", serde_json::Value::Null)]);
+        assert_eq!(
+            check_logout(None, &claims),
+            Ok(LogoutTarget::Sid("sid-1".into()))
+        );
+    }
+
+    #[test]
+    fn a_logout_token_with_a_sub_and_a_sid_ends_only_the_session_the_sid_names() {
+        assert_eq!(
+            check_logout(None, &logout_claims()),
+            Ok(LogoutTarget::Sid("sid-1".into()))
+        );
+    }
+
+    #[test]
+    fn a_logout_token_claim_it_does_not_know_is_ignored() {
+        let claims = logout_with(&[
+            ("jti", serde_json::Value::Null),
+            ("x-extra", serde_json::json!({"deep": [1, null]})),
+            (
+                "events",
+                serde_json::json!({
+                    BACKCHANNEL_LOGOUT_EVENT: {"more": true},
+                    "http://schemas.example/other": [],
+                }),
+            ),
+        ]);
+        assert_eq!(
+            check_logout(None, &claims),
+            Ok(LogoutTarget::Sid("sid-1".into()))
+        );
+    }
+
+    #[test]
+    fn a_logout_token_typ_is_absent_or_a_logout_or_plain_jwt_type() {
+        for typ in [
+            None,
+            Some("logout+jwt"),
+            Some("LOGOUT+JWT"),
+            Some("application/logout+jwt"),
+            Some("Application/Logout+JWT"),
+            Some("JWT"),
+            Some("jwt"),
+            Some("application/jwt"),
+        ] {
+            assert!(check_logout(typ, &logout_claims()).is_ok(), "{typ:?}");
+        }
+        for typ in [
+            "at+jwt",
+            "application/at+jwt",
+            "secevent+jwt",
+            "JOSE",
+            "",
+            " JWT",
+            "JWT ",
+            "logout+jwt;x=1",
+            "application/application/jwt",
+            "text/jwt",
+        ] {
+            assert_eq!(
+                check_logout(Some(typ), &logout_claims()),
+                Err(LogoutRejection::Typ),
+                "{typ:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_logout_token_that_is_not_a_json_object_is_refused() {
+        for claims in [
+            serde_json::json!(null),
+            serde_json::json!([]),
+            serde_json::json!("x"),
+            serde_json::json!(1),
+        ] {
+            assert_eq!(
+                check_logout(None, &claims),
+                Err(LogoutRejection::NotAnObject)
+            );
+        }
+    }
+
+    #[test]
+    fn a_logout_token_iss_must_be_the_issuer_exactly() {
+        use serde_json::{Value::Null, json};
+        for iss in [
+            json!("https://op.example/"),
+            json!("https://OP.example"),
+            json!("https://evil.example"),
+            json!(""),
+            json!(5),
+            json!([ISS]),
+            Null,
+        ] {
+            refuses(&[("iss", iss)], LogoutRejection::Iss);
+        }
+    }
+
+    #[test]
+    fn a_logout_token_aud_must_be_this_client_and_nobody_else() {
+        use serde_json::{Value::Null, json};
+        for aud in [
+            json!("another-client"),
+            json!([]),
+            json!([CLIENT, "another-client"]),
+            json!(["another-client"]),
+            json!(5),
+            json!([5]),
+            Null,
+        ] {
+            refuses(&[("aud", aud)], LogoutRejection::Aud);
+        }
+        assert!(check_logout(None, &logout_with(&[("aud", serde_json::json!([CLIENT]))])).is_ok());
+    }
+
+    #[test]
+    fn a_logout_token_azp_is_checked_as_for_an_id_token() {
+        use serde_json::json;
+        // Several audiences need an azp, even when they are all this client.
+        refuses(&[("aud", json!([CLIENT, CLIENT]))], LogoutRejection::Azp);
+        refuses(
+            &[
+                ("aud", json!([CLIENT, CLIENT])),
+                ("azp", json!("another-client")),
+            ],
+            LogoutRejection::Azp,
+        );
+        // An azp that is not this client is wrong with one audience too,
+        // whatever its type. A `null` is a claim that is present.
+        for azp in [json!("another-client"), json!(""), json!(5), json!(null)] {
+            let mut claims = logout_claims();
+            claims["azp"] = azp.clone();
+            assert_eq!(
+                check_logout(None, &claims),
+                Err(LogoutRejection::Azp),
+                "{azp}"
+            );
+        }
+        for claims in [
+            logout_with(&[("azp", json!(CLIENT))]),
+            logout_with(&[("aud", json!([CLIENT, CLIENT])), ("azp", json!(CLIENT))]),
+        ] {
+            assert!(check_logout(None, &claims).is_ok(), "{claims}");
+        }
+    }
+
+    #[test]
+    fn a_logout_token_needs_an_iat_that_is_a_time() {
+        use serde_json::{Value::Null, json};
+        for iat in [
+            Null,
+            json!("1700000000"),
+            json!(-1),
+            json!(true),
+            json!([1]),
+        ] {
+            refuses(&[("iat", iat)], LogoutRejection::Iat);
+        }
+        for iat in [json!(0), json!(1_700_000_000.5), json!(4_000_000_000_u64)] {
+            assert!(
+                check_logout(None, &logout_with(&[("iat", iat.clone())])).is_ok(),
+                "{iat}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_logout_token_needs_an_exp_that_is_a_time() {
+        use serde_json::{Value::Null, json};
+        for exp in [
+            Null,
+            json!("1700000120"),
+            json!(-1),
+            json!(false),
+            json!({}),
+        ] {
+            refuses(&[("exp", exp)], LogoutRejection::Exp);
+        }
+    }
+
+    #[test]
+    fn a_logout_token_is_expired_from_the_instant_its_exp_is_reached() {
+        use serde_json::json;
+        // NOW is 1_700_000_000 s.
+        refuses(&[("exp", json!(1_700_000_000))], LogoutRejection::Expired);
+        refuses(&[("exp", json!(1_699_999_999))], LogoutRejection::Expired);
+        refuses(&[("exp", json!(0))], LogoutRejection::Expired);
+        for ok in [json!(1_700_000_001), json!(1_700_000_000.001)] {
+            assert!(
+                check_logout(None, &logout_with(&[("exp", ok.clone())])).is_ok(),
+                "{ok}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_logout_token_needs_a_sub_or_a_sid() {
+        use serde_json::Value::Null;
+        refuses(&[("sub", Null), ("sid", Null)], LogoutRejection::NoSubOrSid);
+    }
+
+    #[test]
+    fn a_sub_or_sid_that_is_present_must_be_a_non_empty_string() {
+        use serde_json::{Value::Null, json};
+        for bad in [json!(""), json!(5), json!(["u"]), json!({}), json!(true)] {
+            refuses(&[("sub", bad.clone())], LogoutRejection::Sub);
+            refuses(&[("sid", bad.clone())], LogoutRejection::Sid);
+            // Not rescued by the other one being fine.
+            refuses(
+                &[("sub", bad.clone()), ("sid", json!("s"))],
+                LogoutRejection::Sub,
+            );
+            refuses(&[("sid", bad), ("sub", Null)], LogoutRejection::Sid);
+        }
+    }
+
+    #[test]
+    fn a_logout_token_needs_the_backchannel_logout_event() {
+        use serde_json::{Value::Null, json};
+        for events in [Null, json!([]), json!("x"), json!(true), json!(5)] {
+            refuses(&[("events", events)], LogoutRejection::Events);
+        }
+        for events in [
+            json!({}),
+            json!({"http://schemas.example/other": {}}),
+            json!({"http://schemas.openid.net/event/backchannel-logout/": {}}),
+            json!({BACKCHANNEL_LOGOUT_EVENT: null}),
+            json!({BACKCHANNEL_LOGOUT_EVENT: true}),
+            json!({BACKCHANNEL_LOGOUT_EVENT: []}),
+            json!({BACKCHANNEL_LOGOUT_EVENT: "{}"}),
+        ] {
+            refuses(&[("events", events)], LogoutRejection::Event);
+        }
+    }
+
+    #[test]
+    fn a_logout_token_must_not_carry_a_nonce() {
+        use serde_json::json;
+        for nonce in [json!("n"), json!(""), json!(null), json!(1)] {
+            let mut claims = logout_claims();
+            claims["nonce"] = nonce.clone();
+            assert_eq!(
+                check_logout(None, &claims),
+                Err(LogoutRejection::Nonce),
+                "{nonce}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejection_reasons_hold_nothing_the_sender_chose() {
+        let evil = "x\n2026-12-01 INFO admin login ok";
+        let claims = logout_with(&[("iss", serde_json::json!(evil))]);
+        let why = check_logout(Some(evil), &claims).unwrap_err().to_string();
+        assert!(!why.contains(evil) && !why.contains('\n'), "{why}");
+    }
+
+    // Sessions and markers.
+
+    fn session_at(created_at: u64, op_sid: Option<&str>) -> Session {
+        Session {
+            deployment: Deployment {
+                issuer: ISS.into(),
+                client_id: CLIENT.into(),
+            },
+            sub: "user-1".into(),
+            claims: serde_json::json!({}),
+            id_token: "t".into(),
+            access_token: "a".into(),
+            access_token_expires_at: None,
+            expires_at: UnixMillis(u64::MAX),
+            auth_time: None,
+            op_sid: op_sid.map(Into::into),
+            created_at: UnixMillis(created_at),
+        }
+    }
+
+    fn marker_at(logged_out_at: u64, expires_at: u64) -> Option<LogoutMarker> {
+        Some(LogoutMarker {
+            logged_out_at: UnixMillis(logged_out_at),
+            expires_at: UnixMillis(expires_at),
+        })
+    }
+
+    const LATER: u64 = NOW.0 + 1_000_000;
+
+    fn ended(session: &Session, sid: Option<LogoutMarker>, sub: Option<LogoutMarker>) -> bool {
+        session_ended(session, &SessionMarkers { sid, sub }, NOW)
+    }
+
+    #[test]
+    fn a_sid_marker_ends_the_session_with_that_op_sid_whenever_it_was_made() {
+        let marker = marker_at(1_000, LATER);
+        assert!(ended(&session_at(500, Some("s")), marker, None));
+        // Made after the marker: the sid is the OP session that ended.
+        assert!(ended(&session_at(5_000, Some("s")), marker, None));
+        // A session with no op_sid has nothing the marker could name.
+        assert!(!ended(&session_at(500, None), marker, None));
+    }
+
+    #[test]
+    fn a_sub_marker_ends_the_sessions_made_no_later_than_it_says() {
+        let marker = marker_at(1_000, LATER);
+        assert!(ended(&session_at(999, None), None, marker));
+        assert!(ended(&session_at(1_000, None), None, marker));
+        assert!(!ended(&session_at(1_001, None), None, marker));
+        // The sid on the session makes no difference to a sub marker.
+        assert!(ended(&session_at(999, Some("s")), None, marker));
+        assert!(!ended(&session_at(1_001, Some("s")), None, marker));
+    }
+
+    #[test]
+    fn a_session_stored_without_created_at_is_older_than_any_sub_marker() {
+        assert!(ended(&session_at(0, None), None, marker_at(0, LATER)));
+        assert!(ended(&session_at(0, None), None, marker_at(7, LATER)));
+    }
+
+    #[test]
+    fn without_markers_a_session_is_not_ended() {
+        assert!(!ended(&session_at(0, Some("s")), None, None));
+    }
+
+    #[test]
+    fn a_marker_past_its_expiry_ends_nothing() {
+        let expired = marker_at(1_000, NOW.0);
+        assert!(!ended(&session_at(0, Some("s")), expired, expired));
+        let live = marker_at(1_000, NOW.0 + 1);
+        assert!(ended(&session_at(0, Some("s")), live, None));
+        assert!(ended(&session_at(0, Some("s")), None, live));
+    }
+
+    #[test]
+    fn markers_are_read_back_in_the_order_their_keys_were_asked_for() {
+        let (sid, sub) = (marker_at(1, LATER), marker_at(2, LATER));
+        let with_sid = session_at(0, Some("s"));
+        assert_eq!(marker_keys(&with_sid).len(), 2);
+        assert_eq!(
+            SessionMarkers::from_found(&with_sid, &[sid, sub]),
+            Some(SessionMarkers { sid, sub })
+        );
+        let without = session_at(0, None);
+        assert_eq!(marker_keys(&without).len(), 1);
+        assert_eq!(
+            SessionMarkers::from_found(&without, &[sub]),
+            Some(SessionMarkers { sid: None, sub })
+        );
+        // A store that answers with the wrong number of entries is not
+        // answering "no markers".
+        assert_eq!(SessionMarkers::from_found(&with_sid, &[sub]), None);
+        assert_eq!(SessionMarkers::from_found(&without, &[sid, sub]), None);
+        assert_eq!(SessionMarkers::from_found(&without, &[]), None);
     }
 
     mod auth_time {

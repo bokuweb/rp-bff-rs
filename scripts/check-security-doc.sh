@@ -9,10 +9,16 @@
 # - Every #[ignore] test must be cited in a `Gap:` row.
 # - Every table row must cite a test, or give a reason with `N/A:` or
 #   `Not supported:`.
+# - Anything in backticks that looks like a citation (`src/...::...` or
+#   `tests/...::...`) must be one in the exact form above. A misspelled
+#   citation fails rather than being skipped as ordinary text.
+#
+# SECURITY_DOC names another file to check (scripts/test-check-security-doc.sh
+# uses it to feed broken copies).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-doc=docs/security.md
+doc=${SECURITY_DOC:-docs/security.md}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -57,7 +63,16 @@ grep -n '^|' "$doc" | grep -v '^[0-9]*:| *Requirement *|' | grep -v '^[0-9]*:|[-
 : >"$tmp/gap-cited"
 while IFS= read -r row; do
   line=${row%%:*}
-  cites=$(grep -oE '`(src|tests)/[a-z_/]+\.rs::[a-z0-9_]+`' <<<"$row" | tr -d '`' || true)
+  spans=$(grep -oE '`(src|tests)/[^`]*::[^`]*`' <<<"$row" | tr -d '`' || true)
+  cites=""
+  while IFS= read -r span; do
+    [ -n "$span" ] || continue
+    if [[ $span =~ ^(src|tests)/[a-z_/]+\.rs::[a-z0-9_]+$ ]]; then
+      cites+="$span"$'\n'
+    else
+      fail "line $line: malformed test citation \`$span\` (want src/<path>.rs::<name> or tests/<file>.rs::<name>, lowercase)"
+    fi
+  done <<<"$spans"
   if [ -z "$cites" ]; then
     grep -qE 'N/A:|Not supported:' <<<"$row" || fail "line $line: no test, no N/A:, and no Not supported:"
     continue

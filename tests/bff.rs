@@ -1751,3 +1751,41 @@ async fn backchannel_a_login_in_flight_when_the_op_ends_the_users_sessions_is_en
     assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
     assert!(!alive(&rp, &mut b).await);
 }
+
+#[tokio::test]
+async fn backchannel_once_every_instance_runs_a_shorter_session_ttl_an_ended_session_stays_ended() {
+    // A rolling deploy that shortens session_ttl: the session was made by an
+    // instance on the old, longer lifetime, the marker is written by one on
+    // the new, shorter one and expires with it.
+    let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+    let long = Opts {
+        store: Some(store.clone()),
+        backchannel_logout: true,
+        session_ttl: Some(Duration::from_secs(3600)),
+        ..Opts::default()
+    };
+    let short = Opts {
+        session_ttl: Some(Duration::from_secs(1)),
+        ..long.clone()
+    };
+    let old = Rp::start(long).await;
+    let new = Rp::start_on(old.op.clone(), short).await;
+    let mut b = Browser::new();
+    old.login_as(&mut b, SUB, Some("sid-1")).await;
+    let out = new
+        .logout_with(&LogoutSpec::claims(json!({"sub": SUB})))
+        .await;
+    assert_eq!(out.status, StatusCode::OK);
+    // No read in between (a read of an ended session deletes it), until the
+    // marker has expired.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    // The rollout is over: the instance reading it runs the shorter lifetime.
+    let id = b
+        .cookie(&old.url("/"), Mode::Store.session_cookie())
+        .unwrap();
+    b.set_cookie(&new.url("/"), Mode::Store.session_cookie(), &id);
+    assert!(
+        !alive(&new, &mut b).await,
+        "the session came back once the marker expired"
+    );
+}

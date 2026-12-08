@@ -419,7 +419,8 @@ impl Bff {
                     .await?
                     .filter(|s| s.deployment == self.inner.deployment);
                 let now = UnixMillis::now();
-                let mut live = flow::live_session(stored.clone(), now);
+                let mut live =
+                    flow::live_session(stored.clone(), now, self.inner.config.session_ttl);
                 // A session the OP has ended is a missing one, whatever its
                 // own expiry says. A store that cannot answer fails the
                 // request, never reads as "not ended".
@@ -444,7 +445,11 @@ impl Bff {
                 );
                 let opened = cookie::join_session(presented)
                     .and_then(|sealed| cookie::open(keys, &aad, &sealed));
-                Ok(flow::live_session(opened, UnixMillis::now()))
+                Ok(flow::live_session(
+                    opened,
+                    UnixMillis::now(),
+                    self.inner.config.session_ttl,
+                ))
             }
         }
     }

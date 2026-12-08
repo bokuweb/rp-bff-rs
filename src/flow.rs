@@ -427,9 +427,23 @@ pub fn logout_allowed(
     }
 }
 
-/// A stored session counts only while its own `expires_at` is ahead of `now`.
-pub fn live_session(session: Option<Session>, now: UnixMillis) -> Option<Session> {
-    session.filter(|s| !s.expires_at.has_passed(now))
+/// A stored session counts only while its own `expires_at` is ahead of `now`,
+/// and while less than the reader's `session_ttl` has passed since its login
+/// started (`created_at`). The second bound is what a logout marker relies on:
+/// a marker lives `session_ttl` past the logout, so every session it ends must
+/// be over by then, even one made by an instance with a longer `session_ttl`.
+/// A session with no `created_at` (the epoch, stored by a version that did not
+/// keep it) has only its own expiry.
+pub fn live_session(
+    session: Option<Session>,
+    now: UnixMillis,
+    session_ttl: Duration,
+) -> Option<Session> {
+    session.filter(|s| {
+        let capped =
+            s.created_at != UnixMillis(0) && s.created_at.after(session_ttl).has_passed(now);
+        !s.expires_at.has_passed(now) && !capped
+    })
 }
 
 #[cfg(test)]
@@ -956,6 +970,35 @@ mod tests {
         let live = marker_at(1_000, NOW.0 + 1);
         assert!(ended(&session_at(0, Some("s")), live, None));
         assert!(ended(&session_at(0, Some("s")), None, live));
+    }
+
+    #[test]
+    fn a_session_lives_no_longer_than_the_readers_session_ttl_from_its_login() {
+        const TTL: Duration = Duration::from_secs(10);
+        // Its own expiry is far off: it was made with a longer session_ttl.
+        let session = session_at(NOW.0, Some("s"));
+        let live = |now: u64| live_session(Some(session.clone()), UnixMillis(now), TTL).is_some();
+        assert!(live(NOW.0));
+        assert!(live(NOW.0 + 9_999));
+        assert!(!live(NOW.0 + 10_000));
+        // And its own expiry still holds when it comes first.
+        let shorter = Session {
+            expires_at: UnixMillis(NOW.0 + 5_000),
+            ..session.clone()
+        };
+        assert!(live_session(Some(shorter.clone()), UnixMillis(NOW.0 + 4_999), TTL).is_some());
+        assert!(live_session(Some(shorter), UnixMillis(NOW.0 + 5_000), TTL).is_none());
+    }
+
+    #[test]
+    fn a_session_stored_without_created_at_lives_until_its_own_expiry() {
+        let session = Session {
+            expires_at: UnixMillis(NOW.0),
+            ..session_at(0, None)
+        };
+        let ttl = Duration::from_secs(1);
+        assert!(live_session(Some(session.clone()), UnixMillis(NOW.0 - 1), ttl).is_some());
+        assert!(live_session(Some(session), NOW, ttl).is_none());
     }
 
     #[test]

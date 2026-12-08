@@ -28,6 +28,8 @@ pub struct AppConfig {
     pub post_logout_redirect_uri: Option<String>,
     pub client_auth_post: bool,
     pub scopes: Option<Vec<String>>,
+    /// `BACKCHANNEL_LOGOUT=1`: the OP can end sessions (needs a store).
+    pub backchannel_logout: bool,
     pub store: StoreKind,
 }
 
@@ -116,6 +118,7 @@ impl AppConfig {
             scopes: env::var("SCOPES")
                 .ok()
                 .map(|s| s.split_whitespace().map(str::to_owned).collect()),
+            backchannel_logout: env::var("BACKCHANNEL_LOGOUT").is_ok_and(|v| v == "1"),
             store,
         })
     }

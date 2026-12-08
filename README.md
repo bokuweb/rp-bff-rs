@@ -11,6 +11,8 @@ This crate makes an axum app an OIDC RP (Relying Party). It works in the BFF (Ba
 
 It was written to use fraim-auth directly as the OP, but it uses only standard OIDC. The design is in [docs/design.md](docs/design.md). The map from each spec requirement to the tests that show it is in [docs/security.md](docs/security.md), which also says where rp-bff stands on post-quantum cryptography (hybrid ML-KEM key exchange on every outbound TLS connection). rp-bff turns on the rustls `aws_lc_rs` provider. If your app also turns on rustls `ring`, install a process-wide provider at startup, as that section explains.
 
+Upgrading from 0.1: `Session` has new public fields, `ProviderError` and `ConfigError` are `#[non_exhaustive]`, and `SessionStore` has new methods with default bodies. [CHANGELOG.md](CHANGELOG.md) lists what to change.
+
 ## Usage
 
 ```rust
@@ -76,12 +78,13 @@ By default an RP session ends only when the browser logs out through `POST /auth
 let config = Config::new(/* … */)?.backchannel_logout(true);
 ```
 
-Register `https://app.example.com/auth/backchannel-logout` at the OP as the client's `backchannel_logout_uri`, and, if the OP offers it, turn on `backchannel_logout_session_required` so every ID token carries a `sid`.
+Register `https://app.example.com/auth/backchannel-logout` at the OP as the client's `backchannel_logout_uri`, and, if the OP offers it, turn on `backchannel_logout_session_required` so every ID token carries a `sid`. Register it only once every instance runs this version: an older instance answers the OP's POST with 404, so that logout is lost.
 
-- It needs a session store. `Bff::discover` refuses `Storage::Cookie`, because a session sealed in the browser's cookie cannot be ended from the server ([docs/sessions.md](docs/sessions.md)).
+- It needs a session store that keeps logout markers (`SessionStore::keeps_logout_markers`; the three bundled stores do). `Bff::discover` refuses `Storage::Cookie`, because a session sealed in the browser's cookie cannot be ended from the server ([docs/sessions.md](docs/sessions.md)), and a store that keeps no markers.
+- Every instance that shares the store must use the same `session_ttl`. A marker lives `session_ttl` past the logout, and a session lives at most `session_ttl` after its login started, as the instance reading it counts it.
 - The token must be signed by the OP's key (RS256, from the discovery JWKS) and meet every rule of §2.6. Any failure is a bare 400 and the reason goes to `tracing`. A `kid` the cached JWKS lacks makes the RP fetch the JWKS, at most once a minute for this route, because anyone can post to it.
-- A token with a `sid` ends the one session of the OP that `sid` names (the ID token's `sid` is kept in the session). A token with only a `sub` ends every session of that user in this deployment (issuer and client id; deployments that share a store do not touch each other). With both, the `sid` wins.
-- Nothing is searched for or deleted. The token writes a marker in the store, and every read of a session checks its markers (one extra store call per request, made only when the feature is on). A `sub` marker ends only the sessions made before it, so signing in again after the logout works. A dead session is a missing one: 401 from `AuthSession`.
+- A token with a `sid` ends the one session of the OP that `sid` names (the ID token's `sid` is kept in the session). With a `sub` too, it also ends that user's sessions that have no `sid` (the OP gave none, or they were stored by 0.1.0), since one of them may be the session that ended; the user's sessions with another `sid` stay. A token with only a `sub` ends every session of that user in this deployment (issuer and client id; deployments that share a store do not touch each other).
+- Nothing is searched for or deleted. The token writes a marker in the store, and every read of a session checks its markers (one extra store call per request, made only when the feature is on). A `sub` marker ends only the sessions whose login started before it, so signing in again after the logout works, and a login whose code was in flight at the logout is ended. A dead session is a missing one: 401 from `AuthSession`.
 - A repeated or replayed token writes the marker again and can only log the user out again; there is no `jti` store (§2.6 makes the check optional).
 
 ## Stores
@@ -95,10 +98,10 @@ The crate ships 3 stores.
 | `PostgresStore` | `postgres` | you already run Postgres. Call `delete_expired()` on a schedule. |
 
 ```toml
-rp-bff = { version = "0.1", features = ["dynamodb"] } # or "postgres"
+rp-bff = { version = "0.2", features = ["dynamodb"] } # or "postgres"
 ```
 
-Every store runs `take_login` as one atomic read-and-delete. Rejecting a reused code depends on this. With Back-Channel Logout on, `get_logouts` must also see every `put_logout` that has returned, on any instance (DynamoDB reads with `ConsistentRead`, Postgres is one `SELECT`). The crate checks expiry itself through `expires_at`, so a store's TTL only needs to clean up. To use another database, implement `SessionStore`. The `conformance` test in `tests/store_conformance.rs` checks that your store behaves like the bundled ones. [docs/sessions.md](docs/sessions.md) explains how to choose.
+Every store runs `take_login` as one atomic read-and-delete. Rejecting a reused code depends on this. With Back-Channel Logout on, the store must implement `put_logout`, `get_logouts` and `keeps_logout_markers` (a store written for 0.1.0 compiles without them, and works with the feature off), and `get_logouts` must see every `put_logout` that has returned, on any instance (DynamoDB reads with `ConsistentRead`, Postgres is one `SELECT`). The crate checks expiry itself through `expires_at`, so a store's TTL only needs to clean up. To use another database, implement `SessionStore`. The `conformance` test in `tests/store_conformance.rs` checks that your store behaves like the bundled ones. [docs/sessions.md](docs/sessions.md) explains how to choose.
 
 ## Sessions in cookies
 
@@ -142,7 +145,7 @@ Property tests ([tests/properties.rs](tests/properties.rs)), a stateful model of
 - The session chunks always read back what was written.
 - `/auth/login` drops each bad or repeated parameter on its own, and the `auth_time` check matches its rules for every input.
 - A login finishes only in the browser that started it, only once, and only if the OP's `auth_time` satisfies the `prompt=login` or `max_age` it asked for.
-- A Back-Channel Logout token is accepted only when every rule of §2.6 holds, for any JSON claims, and ends the session its `sid` names or, with none, its user's.
+- A Back-Channel Logout token is accepted only when every rule of §2.6 holds, for any JSON claims, and ends the session its `sid` names (and, with a `sub`, that user's sessions without a `sid`) or, with no `sid`, its user's.
 
 `cargo test --features internals` runs the properties and the flow model. `cargo +nightly fuzz run <target>` runs a fuzz target. CI runs each target for 60 seconds.
 

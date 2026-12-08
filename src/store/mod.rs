@@ -14,7 +14,9 @@ pub use dynamodb::DynamoStore;
 #[cfg(feature = "postgres")]
 pub use postgres::PostgresStore;
 
-use crate::session::{LoginKey, PendingLogin, Session, SessionId, UnixMillis};
+use crate::session::{
+    LoginKey, LogoutKey, LogoutMarker, PendingLogin, Session, SessionId, UnixMillis,
+};
 
 #[derive(Debug, thiserror::Error)]
 #[error("session store: {0}")]
@@ -34,6 +36,20 @@ pub trait SessionStore: Send + Sync {
     async fn get_session(&self, id: &SessionId) -> Result<Option<Session>, StoreError>;
 
     async fn delete_session(&self, id: &SessionId) -> Result<(), StoreError>;
+
+    /// Records that the OP ended the sessions `key` names (Back-Channel
+    /// Logout). Writing a key again replaces its marker. The marker is kept
+    /// until `expires_at`.
+    async fn put_logout(&self, key: &LogoutKey, marker: LogoutMarker) -> Result<(), StoreError>;
+
+    /// The markers for `keys`, one entry per key in the same order, `None` for
+    /// a key with no marker. One round trip, however many keys, and it must
+    /// see every `put_logout` that has returned, on any instance: a stale read
+    /// would let an ended session live on.
+    async fn get_logouts(
+        &self,
+        keys: &[LogoutKey],
+    ) -> Result<Vec<Option<LogoutMarker>>, StoreError>;
 }
 
 const SWEEP_MIN: usize = 1024;
@@ -50,6 +66,12 @@ impl Expires for PendingLogin {
 }
 
 impl Expires for Session {
+    fn expires_at(&self) -> UnixMillis {
+        self.expires_at
+    }
+}
+
+impl Expires for LogoutMarker {
     fn expires_at(&self) -> UnixMillis {
         self.expires_at
     }
@@ -86,6 +108,7 @@ impl<V: Expires> Expiring<V> {
 struct Inner {
     logins: Expiring<PendingLogin>,
     sessions: Expiring<Session>,
+    logouts: Expiring<LogoutMarker>,
 }
 
 /// In-process store. Sessions are lost on restart and not shared between
@@ -134,6 +157,24 @@ impl SessionStore for MemoryStore {
     async fn delete_session(&self, id: &SessionId) -> Result<(), StoreError> {
         self.lock().sessions.map.remove(id.as_str());
         Ok(())
+    }
+
+    async fn put_logout(&self, key: &LogoutKey, marker: LogoutMarker) -> Result<(), StoreError> {
+        self.lock()
+            .logouts
+            .insert(key.as_str(), marker, UnixMillis::now());
+        Ok(())
+    }
+
+    async fn get_logouts(
+        &self,
+        keys: &[LogoutKey],
+    ) -> Result<Vec<Option<LogoutMarker>>, StoreError> {
+        let inner = self.lock();
+        Ok(keys
+            .iter()
+            .map(|key| inner.logouts.map.get(key.as_str()).copied())
+            .collect())
     }
 }
 
@@ -221,6 +262,32 @@ mod tests {
         assert_eq!(store.lock().logins.map.len(), SWEEP_MIN + 1 + SWEEP_MIN / 2);
     }
 
+    fn marker(expires_at: UnixMillis) -> LogoutMarker {
+        LogoutMarker {
+            logged_out_at: UnixMillis(5),
+            expires_at,
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_logout_markers_are_swept_once_the_map_grows_past_the_threshold() {
+        let store = MemoryStore::new();
+        let key = |i: usize| LogoutKey::of(&deployment(), crate::LogoutKind::Sub, &i.to_string());
+        for i in 0..SWEEP_MIN {
+            store
+                .put_logout(&key(i), marker(UnixMillis(1)))
+                .await
+                .unwrap();
+        }
+        let live = marker(UnixMillis::now().after(Duration::from_secs(60)));
+        store.put_logout(&key(SWEEP_MIN), live).await.unwrap();
+        assert_eq!(store.lock().logouts.map.len(), 1);
+        assert_eq!(
+            store.get_logouts(&[key(SWEEP_MIN)]).await.unwrap(),
+            [Some(live)]
+        );
+    }
+
     #[tokio::test]
     async fn take_login_returns_it_once() {
         let store = MemoryStore::new();
@@ -243,6 +310,8 @@ mod tests {
             access_token_expires_at: None,
             expires_at: UnixMillis::now().after(Duration::from_secs(60)),
             auth_time: None,
+            op_sid: None,
+            created_at: UnixMillis(0),
         };
         store.put_session(&id, session).await.unwrap();
         assert_eq!(store.get_session(&id).await.unwrap().unwrap().sub, "u");

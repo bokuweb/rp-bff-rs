@@ -4,6 +4,7 @@
 //! |---|---|---|
 //! | `login#<key>` | JSON of `PendingLogin` | epoch seconds of `expires_at` |
 //! | `session#<id>` | JSON of `Session` | epoch seconds of `expires_at` |
+//! | `logout#<key>` | JSON of `LogoutMarker` | epoch seconds of `expires_at` |
 //!
 //! `ttl` exists only so DynamoDB's TTL feature can clean up. The crate checks
 //! `expires_at` itself, so a row that outlives its TTL is still rejected.
@@ -11,14 +12,17 @@
 use std::{collections::HashMap, time::Duration};
 
 use super::{SessionStore, StoreError};
-use crate::session::{LoginKey, PendingLogin, Session, SessionId, UnixMillis};
+use crate::session::{
+    LoginKey, LogoutKey, LogoutMarker, PendingLogin, Session, SessionId, UnixMillis,
+};
 use async_trait::async_trait;
 use aws_sdk_dynamodb::{
     Client,
     error::{DisplayErrorContext, ProvideErrorMetadata},
     types::{
-        AttributeDefinition, AttributeValue, BillingMode, KeySchemaElement, KeyType, ReturnValue,
-        ScalarAttributeType, TableStatus, TimeToLiveSpecification, TimeToLiveStatus,
+        AttributeDefinition, AttributeValue, BillingMode, KeySchemaElement, KeyType,
+        KeysAndAttributes, ReturnValue, ScalarAttributeType, TableStatus, TimeToLiveSpecification,
+        TimeToLiveStatus,
     },
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -191,6 +195,15 @@ fn session_key(id: &SessionId) -> String {
     format!("session#{}", id.as_str())
 }
 
+fn logout_pk(key: &LogoutKey) -> String {
+    format!("logout#{}", key.as_str())
+}
+
+/// `BatchGetItem` may leave keys unprocessed (throttling, a size limit). They
+/// are asked for again this many times before the read fails: a marker that
+/// was not read is a session that was not ended, so a short read is an error.
+const BATCH_GET_ATTEMPTS: u32 = 5;
+
 fn decode<T: DeserializeOwned>(item: &HashMap<String, AttributeValue>) -> Result<T, StoreError> {
     let data = item
         .get(DATA)
@@ -290,5 +303,70 @@ impl SessionStore for DynamoStore {
             .await
             .map_err(store_error)?;
         Ok(())
+    }
+
+    async fn put_logout(&self, key: &LogoutKey, marker: LogoutMarker) -> Result<(), StoreError> {
+        self.put(logout_pk(key), &marker, marker.expires_at).await
+    }
+
+    /// One strongly consistent `BatchGetItem`, so a marker written through one
+    /// instance is seen by the next request on another.
+    async fn get_logouts(
+        &self,
+        keys: &[LogoutKey],
+    ) -> Result<Vec<Option<LogoutMarker>>, StoreError> {
+        // DynamoDB refuses an empty request and a request that repeats a key.
+        let mut wanted: Vec<String> = keys.iter().map(logout_pk).collect();
+        wanted.sort();
+        wanted.dedup();
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut found: HashMap<String, LogoutMarker> = HashMap::new();
+        let mut request = KeysAndAttributes::builder().consistent_read(true);
+        for pk in &wanted {
+            request = request.keys(HashMap::from([(
+                PK.to_owned(),
+                AttributeValue::S(pk.clone()),
+            )]));
+        }
+        let mut pending =
+            HashMap::from([(self.table.clone(), request.build().map_err(store_error)?)]);
+        for attempt in 0..BATCH_GET_ATTEMPTS {
+            let out = self
+                .client
+                .batch_get_item()
+                .set_request_items(Some(pending))
+                .send()
+                .await
+                .map_err(store_error)?;
+            for item in out
+                .responses()
+                .and_then(|r| r.get(&self.table))
+                .into_iter()
+                .flatten()
+            {
+                let pk = item
+                    .get(PK)
+                    .and_then(|v| v.as_s().ok())
+                    .ok_or_else(|| StoreError("item has no string `pk` attribute".into()))?;
+                found.insert(pk.clone(), decode(item)?);
+            }
+            pending = out
+                .unprocessed_keys()
+                .filter(|u| u.values().any(|k| !k.keys().is_empty()))
+                .cloned()
+                .unwrap_or_default();
+            if pending.is_empty() {
+                return Ok(keys
+                    .iter()
+                    .map(|k| found.get(&logout_pk(k)).copied())
+                    .collect());
+            }
+            tokio::time::sleep(Duration::from_millis(25 << attempt)).await;
+        }
+        Err(StoreError(
+            "BatchGetItem left keys unprocessed after several attempts".into(),
+        ))
     }
 }

@@ -15,8 +15,9 @@ use async_trait::async_trait;
 use axum::http::StatusCode;
 use common::*;
 use rp_bff::{
-    Bff, ClientAuth, Config, Deployment, LoginKey, LoginState, MemoryStore, PendingLogin,
-    ProviderError, ReturnTo, Session, SessionId, SessionStore, StoreError, UnixMillis,
+    Bff, ClientAuth, Config, Deployment, LoginKey, LoginState, LogoutKey, LogoutMarker,
+    MemoryStore, PendingLogin, ProviderError, ReturnTo, Session, SessionId, SessionStore,
+    StoreError, UnixMillis,
 };
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -632,6 +633,8 @@ fn debug_output_of_logins_and_sessions_holds_no_secret() {
         access_token_expires_at: None,
         expires_at: UnixMillis(0),
         auth_time: None,
+        op_sid: None,
+        created_at: UnixMillis(0),
     };
     let id = SessionId::generate();
     let state = LoginState::generate();
@@ -712,6 +715,15 @@ impl SessionStore for Recording {
     }
     async fn delete_session(&self, id: &SessionId) -> Result<(), StoreError> {
         self.inner.delete_session(id).await
+    }
+    async fn put_logout(&self, key: &LogoutKey, marker: LogoutMarker) -> Result<(), StoreError> {
+        self.inner.put_logout(key, marker).await
+    }
+    async fn get_logouts(
+        &self,
+        keys: &[LogoutKey],
+    ) -> Result<Vec<Option<LogoutMarker>>, StoreError> {
+        self.inner.get_logouts(keys).await
     }
 }
 
@@ -925,6 +937,17 @@ impl SessionStore for Failing {
     async fn delete_session(&self, id: &SessionId) -> Result<(), StoreError> {
         self.check()?;
         self.inner.delete_session(id).await
+    }
+    async fn put_logout(&self, key: &LogoutKey, marker: LogoutMarker) -> Result<(), StoreError> {
+        self.check()?;
+        self.inner.put_logout(key, marker).await
+    }
+    async fn get_logouts(
+        &self,
+        keys: &[LogoutKey],
+    ) -> Result<Vec<Option<LogoutMarker>>, StoreError> {
+        self.check()?;
+        self.inner.get_logouts(keys).await
     }
 }
 

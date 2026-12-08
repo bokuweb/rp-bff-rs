@@ -44,7 +44,8 @@ pub use cookie::{CookieKeys, KeyError};
 pub use provider::ProviderError;
 pub use reauth::{MaxAge, Prompt, Reauth};
 pub use session::{
-    Deployment, LoginKey, LoginState, PendingLogin, ReturnTo, Session, SessionId, UnixMillis,
+    Deployment, LoginKey, LoginState, LogoutKey, LogoutKind, LogoutMarker, PendingLogin, ReturnTo,
+    Session, SessionId, UnixMillis,
 };
 #[cfg(feature = "dynamodb")]
 pub use store::DynamoStore;
@@ -320,6 +321,8 @@ impl Bff {
             access_token_expires_at: tokens.access_token_expires_at,
             expires_at: UnixMillis::now().after(config.session_ttl),
             auth_time,
+            op_sid: None,
+            created_at: UnixMillis::now(),
         };
         let mut cookies = match storage {
             Storage::Store(store) => {

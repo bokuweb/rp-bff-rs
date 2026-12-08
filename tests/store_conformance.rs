@@ -133,11 +133,12 @@ async fn logout_markers_of_other_deployments_and_kinds_are_not_found(store: &dyn
         LogoutKey::of(&other_client, LogoutKind::Sub, &value),
         LogoutKey::of(&other_issuer, LogoutKind::Sub, &value),
         LogoutKey::of(&deployment(), LogoutKind::Sid, &value),
+        LogoutKey::of(&deployment(), LogoutKind::SubWithoutSid, &value),
         LogoutKey::of(&deployment(), LogoutKind::Sub, &format!("{value}x")),
     ];
     assert_eq!(
         store.get_logouts(&others).await.unwrap(),
-        [None, None, None, None]
+        [None, None, None, None, None]
     );
     // Writing another deployment's marker leaves this one's alone.
     store.put_logout(&others[0], marker(9_000)).await.unwrap();

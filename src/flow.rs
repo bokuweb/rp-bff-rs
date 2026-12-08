@@ -182,23 +182,34 @@ pub fn azp_ok(audiences: &[&str], azp: Option<&str>, client_id: &str) -> bool {
 /// The event a Back-Channel Logout token carries in `events`.
 pub const BACKCHANNEL_LOGOUT_EVENT: &str = "http://schemas.openid.net/event/backchannel-logout";
 
-/// What a Back-Channel Logout token asks to end: the one OP session its `sid`
-/// names, or, when it has no `sid`, every session of its `sub`. With both, the
-/// `sid` wins: it names the session that ended (§2.7 asks to locate "the
-/// session(s) identified by the iss and sub Claims and/or the sid Claim"), and
-/// ending all of the user's sessions for one of them ending would log the user
-/// out of sessions the OP still holds.
+/// What a Back-Channel Logout token asks to end.
+/// - With a `sid`: the one OP session it names (§2.7 asks to locate "the
+///   session(s) identified by the iss and sub Claims and/or the sid Claim").
+///   The user's sessions with another `op_sid` stay: the OP still holds them.
+///   When the token names the user too, that user's sessions with no `op_sid`
+///   end as well: which OP session each belongs to is unknown, so it may be
+///   this one.
+/// - With only a `sub`: every session of that user.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LogoutTarget {
-    Sid(String),
+    Sid { sid: String, sub: Option<String> },
     Sub(String),
 }
 
 impl LogoutTarget {
-    pub fn key(&self, deployment: &Deployment) -> LogoutKey {
+    /// The markers to write, one key each.
+    pub fn keys(&self, deployment: &Deployment) -> Vec<LogoutKey> {
         match self {
-            Self::Sid(sid) => LogoutKey::of(deployment, LogoutKind::Sid, sid),
-            Self::Sub(sub) => LogoutKey::of(deployment, LogoutKind::Sub, sub),
+            Self::Sid { sid, sub } => {
+                let without_sid = sub
+                    .as_deref()
+                    .map(|sub| LogoutKey::of(deployment, LogoutKind::SubWithoutSid, sub));
+                [LogoutKey::of(deployment, LogoutKind::Sid, sid)]
+                    .into_iter()
+                    .chain(without_sid)
+                    .collect()
+            }
+            Self::Sub(sub) => vec![LogoutKey::of(deployment, LogoutKind::Sub, sub)],
         }
     }
 }
@@ -338,7 +349,10 @@ pub fn check_logout_token(
     let sub = optional_id(claims, "sub").map_err(|()| R::Sub)?;
     let sid = optional_id(claims, "sid").map_err(|()| R::Sid)?;
     let target = match (sid, sub) {
-        (Some(sid), _) => LogoutTarget::Sid(sid.to_owned()),
+        (Some(sid), sub) => LogoutTarget::Sid {
+            sid: sid.to_owned(),
+            sub: sub.map(str::to_owned),
+        },
         (None, Some(sub)) => LogoutTarget::Sub(sub.to_owned()),
         (None, None) => return Err(R::NoSubOrSid),
     };
@@ -359,23 +373,26 @@ pub fn check_logout_token(
     Ok(target)
 }
 
-/// The markers that bear on one session: the one for its OP `sid`, and the
-/// one for its `sub`. `None` for one that is not there.
+/// The markers that bear on one session, `None` for one that is not there:
+/// the one for its `sub`, and either the one for its OP `sid` (when it has
+/// one) or the one for its user's sessions without an `op_sid` (when not).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionMarkers {
     pub sid: Option<LogoutMarker>,
     pub sub: Option<LogoutMarker>,
+    pub sub_without_sid: Option<LogoutMarker>,
 }
 
-/// The keys to read for a session, `sid` first when it has one: the order
-/// [`SessionMarkers::from_found`] reads them back in.
+/// The keys to read for a session: `[sid, sub]` when it has an `op_sid`,
+/// `[sub, sub without sid]` when not. The order [`SessionMarkers::from_found`]
+/// reads them back in.
 pub fn marker_keys(session: &Session) -> Vec<LogoutKey> {
-    let sid = session
-        .op_sid
-        .as_deref()
-        .map(|sid| LogoutKey::of(&session.deployment, LogoutKind::Sid, sid));
-    let sub = LogoutKey::of(&session.deployment, LogoutKind::Sub, &session.sub);
-    sid.into_iter().chain([sub]).collect()
+    let key = |kind, value: &str| LogoutKey::of(&session.deployment, kind, value);
+    let sub = key(LogoutKind::Sub, &session.sub);
+    match &session.op_sid {
+        Some(sid) => vec![key(LogoutKind::Sid, sid), sub],
+        None => vec![sub, key(LogoutKind::SubWithoutSid, &session.sub)],
+    }
 }
 
 impl SessionMarkers {
@@ -387,10 +404,12 @@ impl SessionMarkers {
             (true, [sid, sub]) => Some(Self {
                 sid: *sid,
                 sub: *sub,
+                sub_without_sid: None,
             }),
-            (false, [sub]) => Some(Self {
+            (false, [sub, sub_without_sid]) => Some(Self {
                 sid: None,
                 sub: *sub,
+                sub_without_sid: *sub_without_sid,
             }),
             _ => None,
         }
@@ -400,16 +419,23 @@ impl SessionMarkers {
 /// Whether the OP has ended this session (Back-Channel Logout §2.7).
 /// - A `sid` marker ends the session whose `op_sid` it names, whenever the
 ///   session was made.
-/// - A `sub` marker ends the user's sessions made no later than it said. A
-///   login after the OP logged the user out starts a session it does not touch.
-///   A session with no `created_at` (the epoch) is older than any marker.
+/// - A `sub` marker ends the user's sessions whose login started no later than
+///   it said. A login after the OP logged the user out starts a session it
+///   does not touch. A session with no `created_at` (the epoch) is older than
+///   any marker.
+/// - A `sub` marker for sessions without a `sid` does the same, to the user's
+///   sessions that have no `op_sid` only.
 /// - A marker past its `expires_at` says nothing: every session it could end
 ///   has expired too.
 pub fn session_ended(session: &Session, markers: &SessionMarkers, now: UnixMillis) -> bool {
     let current = |m: Option<LogoutMarker>| m.filter(|m| !m.expires_at.has_passed(now));
-    let by_sid = session.op_sid.is_some() && current(markers.sid).is_some();
-    let by_sub = current(markers.sub).is_some_and(|m| m.logged_out_at >= session.created_at);
-    by_sid || by_sub
+    let no_later =
+        |m: Option<LogoutMarker>| current(m).is_some_and(|m| m.logged_out_at >= session.created_at);
+    let (by_sid, by_sub_without_sid) = match session.op_sid {
+        Some(_) => (current(markers.sid).is_some(), false),
+        None => (false, no_later(markers.sub_without_sid)),
+    };
+    by_sid || no_later(markers.sub) || by_sub_without_sid
 }
 
 /// `POST /auth/logout` goes ahead only for a request from the app's own
@@ -613,6 +639,15 @@ mod tests {
         check_logout_token(typ, claims, ISS, CLIENT, NOW)
     }
 
+    /// What the default claims ask to end: `sid-1`, and user-1's sessions
+    /// without a sid.
+    fn sid_1_of_user_1() -> LogoutTarget {
+        LogoutTarget::Sid {
+            sid: "sid-1".into(),
+            sub: Some("user-1".into()),
+        }
+    }
+
     fn refuses(changes: &[(&str, serde_json::Value)], why: LogoutRejection) {
         assert_eq!(
             check_logout(None, &logout_with(changes)),
@@ -625,7 +660,7 @@ mod tests {
     fn a_logout_token_that_meets_every_rule_is_accepted() {
         assert_eq!(
             check_logout(Some("logout+jwt"), &logout_claims()),
-            Ok(LogoutTarget::Sid("sid-1".into()))
+            Ok(sid_1_of_user_1())
         );
     }
 
@@ -643,15 +678,31 @@ mod tests {
         let claims = logout_with(&[("sub", serde_json::Value::Null)]);
         assert_eq!(
             check_logout(None, &claims),
-            Ok(LogoutTarget::Sid("sid-1".into()))
+            Ok(LogoutTarget::Sid {
+                sid: "sid-1".into(),
+                sub: None
+            })
         );
     }
 
     #[test]
-    fn a_logout_token_with_a_sub_and_a_sid_ends_only_the_session_the_sid_names() {
+    fn a_logout_token_with_a_sub_and_a_sid_ends_that_session_and_the_users_sessions_without_a_sid()
+    {
+        assert_eq!(check_logout(None, &logout_claims()), Ok(sid_1_of_user_1()));
+        let dep = Deployment {
+            issuer: ISS.into(),
+            client_id: CLIENT.into(),
+        };
         assert_eq!(
-            check_logout(None, &logout_claims()),
-            Ok(LogoutTarget::Sid("sid-1".into()))
+            sid_1_of_user_1().keys(&dep),
+            [
+                LogoutKey::of(&dep, LogoutKind::Sid, "sid-1"),
+                LogoutKey::of(&dep, LogoutKind::SubWithoutSid, "user-1"),
+            ]
+        );
+        assert_eq!(
+            LogoutTarget::Sub("user-1".into()).keys(&dep),
+            [LogoutKey::of(&dep, LogoutKind::Sub, "user-1")]
         );
     }
 
@@ -668,10 +719,7 @@ mod tests {
                 }),
             ),
         ]);
-        assert_eq!(
-            check_logout(None, &claims),
-            Ok(LogoutTarget::Sid("sid-1".into()))
-        );
+        assert_eq!(check_logout(None, &claims), Ok(sid_1_of_user_1()));
     }
 
     #[test]
@@ -928,7 +976,38 @@ mod tests {
     const LATER: u64 = NOW.0 + 1_000_000;
 
     fn ended(session: &Session, sid: Option<LogoutMarker>, sub: Option<LogoutMarker>) -> bool {
-        session_ended(session, &SessionMarkers { sid, sub }, NOW)
+        let markers = SessionMarkers {
+            sid,
+            sub,
+            sub_without_sid: None,
+        };
+        session_ended(session, &markers, NOW)
+    }
+
+    fn ended_by_sub_without_sid(session: &Session, marker: Option<LogoutMarker>) -> bool {
+        let markers = SessionMarkers {
+            sub_without_sid: marker,
+            ..SessionMarkers::default()
+        };
+        session_ended(session, &markers, NOW)
+    }
+
+    #[test]
+    fn a_marker_for_sessions_without_a_sid_ends_those_made_no_later_than_it_says() {
+        let marker = marker_at(1_000, LATER);
+        assert!(ended_by_sub_without_sid(&session_at(999, None), marker));
+        assert!(ended_by_sub_without_sid(&session_at(1_000, None), marker));
+        assert!(!ended_by_sub_without_sid(&session_at(1_001, None), marker));
+        assert!(ended_by_sub_without_sid(&session_at(0, None), marker));
+        // A session with an op_sid is ended by its own sid only.
+        assert!(!ended_by_sub_without_sid(
+            &session_at(999, Some("s")),
+            marker
+        ));
+        assert!(!ended_by_sub_without_sid(
+            &session_at(999, None),
+            marker_at(1_000, NOW.0)
+        ));
     }
 
     #[test]
@@ -1003,23 +1082,49 @@ mod tests {
 
     #[test]
     fn markers_are_read_back_in_the_order_their_keys_were_asked_for() {
-        let (sid, sub) = (marker_at(1, LATER), marker_at(2, LATER));
+        let (sid, sub, other) = (
+            marker_at(1, LATER),
+            marker_at(2, LATER),
+            marker_at(3, LATER),
+        );
+        let key = |kind, value| LogoutKey::of(&session_at(0, None).deployment, kind, value);
         let with_sid = session_at(0, Some("s"));
-        assert_eq!(marker_keys(&with_sid).len(), 2);
+        assert_eq!(
+            marker_keys(&with_sid),
+            [key(LogoutKind::Sid, "s"), key(LogoutKind::Sub, "user-1")]
+        );
         assert_eq!(
             SessionMarkers::from_found(&with_sid, &[sid, sub]),
-            Some(SessionMarkers { sid, sub })
+            Some(SessionMarkers {
+                sid,
+                sub,
+                sub_without_sid: None
+            })
         );
         let without = session_at(0, None);
-        assert_eq!(marker_keys(&without).len(), 1);
         assert_eq!(
-            SessionMarkers::from_found(&without, &[sub]),
-            Some(SessionMarkers { sid: None, sub })
+            marker_keys(&without),
+            [
+                key(LogoutKind::Sub, "user-1"),
+                key(LogoutKind::SubWithoutSid, "user-1")
+            ]
+        );
+        assert_eq!(
+            SessionMarkers::from_found(&without, &[sub, other]),
+            Some(SessionMarkers {
+                sid: None,
+                sub,
+                sub_without_sid: other
+            })
         );
         // A store that answers with the wrong number of entries is not
         // answering "no markers".
         assert_eq!(SessionMarkers::from_found(&with_sid, &[sub]), None);
-        assert_eq!(SessionMarkers::from_found(&without, &[sid, sub]), None);
+        assert_eq!(SessionMarkers::from_found(&without, &[sub]), None);
+        assert_eq!(
+            SessionMarkers::from_found(&without, &[sid, sub, other]),
+            None
+        );
         assert_eq!(SessionMarkers::from_found(&without, &[]), None);
     }
 

@@ -118,12 +118,16 @@ impl LoginKey {
     }
 }
 
-/// What a Back-Channel Logout token names: one session of the OP (`sid`), or
-/// every session of one user (`sub`).
+/// Which sessions a [`LogoutMarker`] ends: the one with an OP session id
+/// (`sid`), every session of one user (`sub`), or the sessions of one user
+/// that have no OP session id (`SubWithoutSid`, written for a token with both
+/// a `sid` and a `sub`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LogoutKind {
     Sid,
     Sub,
+    SubWithoutSid,
 }
 
 impl LogoutKind {
@@ -131,6 +135,7 @@ impl LogoutKind {
         match self {
             Self::Sid => b"sid",
             Self::Sub => b"sub",
+            Self::SubWithoutSid => b"sub without sid",
         }
     }
 }
@@ -434,6 +439,11 @@ mod tests {
         );
         for other in [
             LogoutKey::of(&dep("https://op.example", "c"), LogoutKind::Sid, "u"),
+            LogoutKey::of(
+                &dep("https://op.example", "c"),
+                LogoutKind::SubWithoutSid,
+                "u",
+            ),
             LogoutKey::of(&dep("https://op.example", "c"), LogoutKind::Sub, "v"),
             LogoutKey::of(&dep("https://op.example", "d"), LogoutKind::Sub, "u"),
             LogoutKey::of(&dep("https://op2.example", "c"), LogoutKind::Sub, "u"),

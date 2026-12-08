@@ -507,10 +507,15 @@ impl Bff {
             logged_out_at: now,
             expires_at: now.after(config.session_ttl),
         };
-        store
-            .put_logout(&target.key(deployment), marker)
-            .await
-            .map_err(|e| BackchannelError::Failed(e.into()))
+        // A token with a sid and a sub writes two markers. If either fails the
+        // OP gets a 500 and sends the token again, which rewrites both.
+        for key in target.keys(deployment) {
+            store
+                .put_logout(&key, marker)
+                .await
+                .map_err(|e| BackchannelError::Failed(e.into()))?;
+        }
+        Ok(())
     }
 
     /// The cookie changes that end the session in the browser.

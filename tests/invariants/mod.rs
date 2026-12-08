@@ -662,10 +662,10 @@ fn numeric_date(v: Option<&Value>) -> Option<f64> {
 }
 
 /// What Back-Channel Logout 1.0 §2.4 and §2.6 say about a token that has been
-/// signed by the OP, written out again: `Some((kind, value))` when every rule
-/// holds. This crate also refuses an empty `sub` or `sid` and any audience
+/// signed by the OP, written out again: `Some(markers)` when every rule
+/// holds, each marker a `(kind, value)`. This crate also refuses an empty `sub` or `sid` and any audience
 /// but its own, as for ID tokens (OIDC Core 3.1.3.7 step 3).
-fn logout_spec(typ: Option<&str>, claims: &Value, now: u64) -> Option<(&'static str, String)> {
+fn logout_spec(typ: Option<&str>, claims: &Value, now: u64) -> Option<Vec<(&'static str, String)>> {
     let claims = claims.as_object()?;
     let string = |name: &str| claims.get(name).and_then(Value::as_str);
 
@@ -710,23 +710,27 @@ fn logout_spec(typ: Option<&str>, claims: &Value, now: u64) -> Option<(&'static 
     if claims.contains_key("nonce") {
         return None;
     }
-    // sub and sid: each a non-empty string if there; one at least. A sid wins.
+    // sub and sid: each a non-empty string if there; one at least. A sid
+    // names the session; with a sub too, the user's sessions that have no sid
+    // may be that session, so they end as well. A sub alone ends the user's.
     let id = |name: &str| match claims.get(name) {
         None => Some(None),
         Some(Value::String(s)) if !s.is_empty() => Some(Some(s.clone())),
         Some(_) => None,
     };
     match (id("sid")?, id("sub")?) {
-        (Some(sid), _) => Some(("sid", sid)),
-        (None, Some(sub)) => Some(("sub", sub)),
+        (Some(sid), None) => Some(vec![("sid", sid)]),
+        (Some(sid), Some(sub)) => Some(vec![("sid", sid), ("sub without sid", sub)]),
+        (None, Some(sub)) => Some(vec![("sub", sub)]),
         (None, None) => None,
     }
 }
 
 /// Any `typ` and any claims at all: the rules decide, in both directions. A
 /// token is accepted only if every rule holds, and one that meets them all is
-/// accepted; nothing panics. An accepted token ends the one session its `sid`
-/// names, or, with none, its user's.
+/// accepted; nothing panics. An accepted token writes the markers the rules
+/// say: the one session its `sid` names (and, with a `sub`, that user's
+/// sessions without a `sid`), or, with no `sid`, every session of its user.
 pub fn logout_token(typ: Option<&str>, claims: &Value, now: u64) -> Check {
     let got = internals::check_logout_token(typ, claims, LOGOUT_ISSUER, LOGOUT_CLIENT, now);
     let want = logout_spec(typ, claims, now);

@@ -1461,13 +1461,13 @@ async fn backchannel_a_login_after_the_logout_survives_it() {
 }
 
 #[tokio::test]
-async fn backchannel_a_session_the_op_gave_no_sid_ends_by_sub_only() {
+async fn backchannel_a_session_the_op_gave_no_sid_ends_by_a_token_that_names_its_user() {
     let rp = Rp::start(Opts::backchannel()).await;
     let mut b = Browser::new();
     rp.login_as(&mut b, SUB, None).await;
-    // The token names an OP session this one never had a sid for.
+    // A token with only a sid names nobody this session can be matched to.
     let out = rp
-        .logout_with(&LogoutSpec::claims(json!({"sid": "sid-1"})))
+        .logout_with(&LogoutSpec::claims(json!({"sid": "sid-1", "sub": null})))
         .await;
     assert_eq!(out.status, StatusCode::OK);
     assert!(alive(&rp, &mut b).await);
@@ -1788,4 +1788,58 @@ async fn backchannel_once_every_instance_runs_a_shorter_session_ttl_an_ended_ses
         !alive(&new, &mut b).await,
         "the session came back once the marker expired"
     );
+}
+
+#[tokio::test]
+async fn backchannel_a_session_without_an_op_sid_is_ended_by_a_token_with_a_sid_and_its_sub() {
+    let rp = Rp::start(Opts::backchannel()).await;
+    let (mut no_sid, mut other_sid) = (Browser::new(), Browser::new());
+    rp.login_as(&mut no_sid, SUB, None).await;
+    rp.login_as(&mut other_sid, SUB, Some("sid-2")).await;
+    // The OP ended one of the user's sessions. Which OP session the one
+    // without an op_sid belongs to is unknown, so it may be this one.
+    let out = rp
+        .logout_with(&LogoutSpec::claims(json!({"sid": "sid-9", "sub": SUB})))
+        .await;
+    assert_eq!(out.status, StatusCode::OK);
+    assert!(!alive(&rp, &mut no_sid).await);
+    assert!(
+        alive(&rp, &mut other_sid).await,
+        "a session the OP named with another sid is still on"
+    );
+}
+
+#[tokio::test]
+async fn backchannel_a_session_stored_before_the_upgrade_is_ended_by_a_token_with_a_sid_and_its_sub()
+ {
+    let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+    let rp = Rp::start(Opts {
+        store: Some(store.clone()),
+        backchannel_logout: true,
+        ..Opts::default()
+    })
+    .await;
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, Some("sid-1")).await;
+    // Rewrite it as 0.1.0 stored it: no op_sid and no created_at.
+    let id = b
+        .cookie(&rp.url("/"), Mode::Store.session_cookie())
+        .unwrap();
+    let id = SessionId::parse(&id).unwrap();
+    let mut json = serde_json::to_value(store.get_session(&id).await.unwrap().unwrap()).unwrap();
+    for field in ["op_sid", "created_at"] {
+        json.as_object_mut().unwrap().remove(field);
+    }
+    store
+        .put_session(&id, serde_json::from_value(json).unwrap())
+        .await
+        .unwrap();
+    assert!(alive(&rp, &mut b).await);
+
+    // The token as oidc-provider and Keycloak send it: a sid and a sub.
+    let out = rp
+        .logout_with(&LogoutSpec::claims(json!({"sid": "sid-1", "sub": SUB})))
+        .await;
+    assert_eq!(out.status, StatusCode::OK);
+    assert!(!alive(&rp, &mut b).await);
 }

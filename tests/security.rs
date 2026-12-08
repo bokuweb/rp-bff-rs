@@ -519,7 +519,7 @@ async fn discovery_over_tls_refuses_an_untrusted_certificate() {
         .unwrap();
     let key = PrivateKeyDer::from_pem_slice(include_bytes!("fixtures/tls-key.pem")).unwrap();
     let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
@@ -1064,7 +1064,7 @@ async fn an_app_reads_the_claims_and_only_a_live_access_token(mode) {
 // A name led by Unicode whitespace is no `__Host-` cookie to a browser, so a
 // sibling subdomain can set it; the RP must not read it as one either.
 async fn get_with_raw_cookie_header(url: &str, cookie: &str) -> (StatusCode, String, Vec<String>) {
-    let client = reqwest::Client::builder()
+    let client = client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();

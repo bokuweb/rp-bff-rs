@@ -1,6 +1,9 @@
 //! The OP: discovery, authorize URL, code exchange, ID token verification.
 
-use std::{sync::RwLock, time::Duration};
+use std::{
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 use openidconnect::{
     AdditionalProviderMetadata, AuthType, AuthenticationFlow, AuthorizationCode,
@@ -16,6 +19,7 @@ use openidconnect::{
     },
     reqwest,
 };
+use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -110,14 +114,45 @@ pub(crate) struct Tokens {
     pub access_token_expires_at: Option<UnixMillis>,
 }
 
+/// The TLS settings for every request to the OP. They use the aws-lc-rs
+/// provider, whose key exchange groups put the hybrid X25519MLKEM768 first, so
+/// the client secret, codes and tokens are not exposed to harvest-now,
+/// decrypt-later capture. The provider is passed in, not installed as the
+/// process default: a library must not set process-wide state.
+fn tls_config(extra_roots: &[CertificateDer<'static>]) -> rustls::ClientConfig {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for root in extra_roots {
+        roots.add(root.clone()).expect("a valid test root");
+    }
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("aws-lc-rs supports the default protocol versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    // reqwest sets ALPN itself only on a config it builds. Without the `http2`
+    // feature, it asks for HTTP/1.1, so this one does too.
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config
+}
+
+/// The client for every request to the OP. `extra_roots` is for tests.
+pub(crate) fn http_client(
+    extra_roots: &[CertificateDer<'static>],
+) -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::ClientBuilder::new()
+        .use_preconfigured_tls(tls_config(extra_roots))
+        // Following redirects would let the OP's endpoints bounce us anywhere.
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+}
+
 impl Provider {
     pub async fn discover(config: &Config) -> Result<Self, ProviderError> {
-        let http = reqwest::ClientBuilder::new()
-            // Following redirects would let the OP's endpoints bounce us anywhere.
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(ProviderError::Http)?;
+        let http = http_client(&[]).map_err(ProviderError::Http)?;
 
         let issuer = IssuerUrl::new(config.issuer.clone())
             .map_err(|e| ProviderError::Discovery(e.to_string()))?;
@@ -318,5 +353,134 @@ mod tests {
         assert!(!ok(&["me"], Some("")));
         assert!(!ok(&["me", "me"], None));
         assert!(!ok(&["me", "other"], Some("other")));
+    }
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_rustls::rustls::{
+        self,
+        crypto::{CryptoProvider, aws_lc_rs},
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    };
+
+    // A test CA and a `localhost` certificate it signed (the key is test-only).
+    const CA: &[u8] = include_bytes!("../tests/fixtures/tls-test-ca.pem");
+    const LEAF: &[u8] = include_bytes!("../tests/fixtures/tls-test-leaf.pem");
+    const KEY: &[u8] = include_bytes!("../tests/fixtures/tls-test-leaf-key.pem");
+
+    /// What the server saw of a handshake.
+    struct Handshake {
+        group: rustls::NamedGroup,
+        alpn: Option<Vec<u8>>,
+    }
+
+    /// Serves one HTTPS response from a `localhost` server that offers only
+    /// `groups` and speaks HTTP/1.1 over ALPN, and returns the URL and what
+    /// the handshake chose.
+    async fn serve_once(
+        groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+    ) -> (String, tokio::task::JoinHandle<Handshake>) {
+        let provider = CryptoProvider {
+            kx_groups: groups,
+            ..aws_lc_rs::default_provider()
+        };
+        let certs = CertificateDer::pem_slice_iter(LEAF)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(KEY).unwrap();
+        let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        server.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "https://localhost:{}/",
+            listener.local_addr().unwrap().port()
+        );
+        let served = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor
+                .accept(tcp)
+                .await
+                .expect("the TLS handshake failed");
+            let connection = tls.get_ref().1;
+            let handshake = Handshake {
+                group: connection.negotiated_key_exchange_group().unwrap().name(),
+                alpn: connection.alpn_protocol().map(<[u8]>::to_vec),
+            };
+            let mut request = [0u8; 1024];
+            let _ = tls.read(&mut request).await.unwrap();
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            tls.shutdown().await.unwrap();
+            handshake
+        });
+        (url, served)
+    }
+
+    fn test_root() -> Vec<CertificateDer<'static>> {
+        CertificateDer::pem_slice_iter(CA)
+            .map(|c| c.unwrap())
+            .collect()
+    }
+
+    async fn get(url: &str) -> Result<String, reqwest::Error> {
+        http_client(&test_root())?
+            .get(url)
+            .send()
+            .await?
+            .text()
+            .await
+    }
+
+    #[test]
+    fn the_op_client_offers_ml_kem_first() {
+        let config = tls_config(&[]);
+        let offered: Vec<_> = config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(offered[0], rustls::NamedGroup::X25519MLKEM768);
+    }
+
+    #[tokio::test]
+    async fn the_op_client_completes_a_handshake_with_a_server_that_requires_ml_kem() {
+        let (url, served) = serve_once(vec![aws_lc_rs::kx_group::X25519MLKEM768]).await;
+        assert_eq!(get(&url).await.expect("the request failed"), "ok");
+        assert_eq!(
+            served.await.unwrap().group,
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
+
+    #[tokio::test]
+    async fn the_op_client_prefers_ml_kem_when_the_server_allows_a_classical_group_too() {
+        let (url, served) = serve_once(vec![
+            aws_lc_rs::kx_group::X25519,
+            aws_lc_rs::kx_group::X25519MLKEM768,
+        ])
+        .await;
+        assert_eq!(get(&url).await.expect("the request failed"), "ok");
+        assert_eq!(
+            served.await.unwrap().group,
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
+
+    #[tokio::test]
+    async fn the_op_client_asks_for_http_1_1_over_alpn_as_before() {
+        let (url, served) = serve_once(vec![aws_lc_rs::kx_group::X25519MLKEM768]).await;
+        assert_eq!(get(&url).await.expect("the request failed"), "ok");
+        assert_eq!(
+            served.await.unwrap().alpn.as_deref(),
+            Some(&b"http/1.1"[..])
+        );
     }
 }

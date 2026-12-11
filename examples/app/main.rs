@@ -26,7 +26,8 @@
 //!
 //! Open `http://localhost:8080/`. Optional: `POST_LOGOUT_REDIRECT_URI`,
 //! `CLIENT_AUTH=post` (default `basic`), `SCOPES="profile email"` (`openid` is
-//! always sent), `RUST_LOG`.
+//! always sent), `BACKCHANNEL_LOGOUT=1` (serve `POST /auth/backchannel-logout`;
+//! register it at the OP, and not with `STORE=cookie`), `RUST_LOG`.
 //!
 //! # Run two instances on DynamoDB Local
 //!
@@ -130,6 +131,9 @@ async fn run(app: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(uri) = &app.post_logout_redirect_uri {
         config = config.post_logout_redirect_uri(uri)?;
     }
+    // Register `<origin>/auth/backchannel-logout` at the OP as the client's
+    // `backchannel_logout_uri`. Not with `STORE=cookie`: `Bff::discover` refuses.
+    config = config.backchannel_logout(app.backchannel_logout);
 
     let storage: Storage = match app.store {
         StoreKind::Memory => Arc::new(MemoryStore::new()).into(),

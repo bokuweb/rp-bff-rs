@@ -1,11 +1,23 @@
 #[macro_use]
 mod common;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
+use async_trait::async_trait;
 use axum::http::StatusCode;
 use common::*;
-use rp_bff::{ClientAuth, CookieKeys, MemoryStore, SessionStore};
+use rp_bff::{
+    Bff, ClientAuth, Config, ConfigError, CookieKeys, Deployment, LoginKey, LogoutKey, LogoutKind,
+    LogoutMarker, MemoryStore, PendingLogin, ProviderError, Session, SessionId, SessionStore,
+    StoreError, UnixMillis,
+};
+use serde_json::json;
 
 both_modes! {
 async fn happy_path(mode) {
@@ -1278,4 +1290,574 @@ async fn cookie_mode_the_login_cookie_fits_with_the_largest_prompt_and_max_age()
     assert!(name_value.len() <= 4096, "{} bytes", name_value.len());
     let done = b.get(&callback).await;
     assert_eq!(done.location(), return_to);
+}
+
+// Back-Channel Logout 1.0, the RP side: the OP ends sessions this RP holds.
+
+/// A `MemoryStore` that counts marker reads and can fail or shorten them.
+#[derive(Default)]
+struct Markers {
+    inner: MemoryStore,
+    reads: AtomicUsize,
+    fail_reads: AtomicBool,
+    fail_writes: AtomicBool,
+    short_answer: AtomicBool,
+}
+
+#[async_trait]
+impl SessionStore for Markers {
+    fn keeps_logout_markers(&self) -> bool {
+        self.inner.keeps_logout_markers()
+    }
+    async fn put_login(&self, key: &LoginKey, login: PendingLogin) -> Result<(), StoreError> {
+        self.inner.put_login(key, login).await
+    }
+    async fn take_login(&self, key: &LoginKey) -> Result<Option<PendingLogin>, StoreError> {
+        self.inner.take_login(key).await
+    }
+    async fn put_session(&self, id: &SessionId, session: Session) -> Result<(), StoreError> {
+        self.inner.put_session(id, session).await
+    }
+    async fn get_session(&self, id: &SessionId) -> Result<Option<Session>, StoreError> {
+        self.inner.get_session(id).await
+    }
+    async fn delete_session(&self, id: &SessionId) -> Result<(), StoreError> {
+        self.inner.delete_session(id).await
+    }
+    async fn put_logout(&self, key: &LogoutKey, marker: LogoutMarker) -> Result<(), StoreError> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Err(StoreError("the store is down".into()));
+        }
+        self.inner.put_logout(key, marker).await
+    }
+    async fn get_logouts(
+        &self,
+        keys: &[LogoutKey],
+    ) -> Result<Vec<Option<LogoutMarker>>, StoreError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.fail_reads.load(Ordering::SeqCst) {
+            return Err(StoreError("the store is down".into()));
+        }
+        if self.short_answer.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
+        self.inner.get_logouts(keys).await
+    }
+}
+
+fn markers_opts(store: &Arc<Markers>) -> Opts {
+    Opts {
+        store: Some(store.clone()),
+        backchannel_logout: true,
+        ..Opts::default()
+    }
+}
+
+async fn alive(rp: &Rp, b: &mut Browser) -> bool {
+    match session_status(rp, b).await {
+        StatusCode::OK => true,
+        StatusCode::UNAUTHORIZED => false,
+        other => panic!("/auth/session answered {other}"),
+    }
+}
+
+fn no_store(resp: &Resp) -> bool {
+    resp.headers
+        .get("cache-control")
+        .map(|v| v.to_str().unwrap())
+        == Some("no-store")
+}
+
+#[tokio::test]
+async fn backchannel_a_sid_ends_only_the_session_it_names() {
+    let rp = Rp::start(Opts::backchannel()).await;
+    let (mut first, mut second) = (Browser::new(), Browser::new());
+    rp.login_as(&mut first, SUB, Some("sid-1")).await;
+    rp.login_as(&mut second, SUB, Some("sid-2")).await;
+    assert!(alive(&rp, &mut first).await && alive(&rp, &mut second).await);
+
+    // The token has a sub as well, and still ends one session: the sid names it.
+    let out = rp
+        .logout_with(&LogoutSpec::claims(json!({"sid": "sid-1"})))
+        .await;
+    assert_eq!(out.status, StatusCode::OK, "{}", out.body);
+    assert!(no_store(&out));
+    assert!(
+        !alive(&rp, &mut first).await,
+        "the session of sid-1 is over"
+    );
+    assert!(
+        alive(&rp, &mut second).await,
+        "another session of the same user"
+    );
+
+    // And a token with only a sid does the same.
+    let out = rp
+        .logout_with(&LogoutSpec::claims(json!({"sid": "sid-2", "sub": null})))
+        .await;
+    assert_eq!(out.status, StatusCode::OK, "{}", out.body);
+    assert!(!alive(&rp, &mut second).await);
+}
+
+#[tokio::test]
+async fn backchannel_a_sub_ends_every_session_of_that_user_in_this_deployment_only() {
+    let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+    let opts = Opts {
+        store: Some(store),
+        backchannel_logout: true,
+        ..Opts::default()
+    };
+    // Two deployments in one store: another issuer, the same client id.
+    let (here, elsewhere) = (Rp::start(opts.clone()).await, Rp::start(opts).await);
+    let (mut a1, mut a2, mut other_user, mut b1) = (
+        Browser::new(),
+        Browser::new(),
+        Browser::new(),
+        Browser::new(),
+    );
+    here.login_as(&mut a1, SUB, Some("sid-1")).await;
+    here.login_as(&mut a2, SUB, Some("sid-2")).await;
+    here.login_as(&mut other_user, "user-456", Some("sid-3"))
+        .await;
+    elsewhere.login_as(&mut b1, SUB, Some("sid-1")).await;
+
+    let out = here
+        .logout_with(&LogoutSpec::claims(json!({"sub": SUB})))
+        .await;
+    assert_eq!(out.status, StatusCode::OK, "{}", out.body);
+    assert!(!alive(&here, &mut a1).await && !alive(&here, &mut a2).await);
+    assert!(alive(&here, &mut other_user).await, "another user");
+    assert!(
+        alive(&elsewhere, &mut b1).await,
+        "the same sub and sid under another issuer"
+    );
+
+    // Likewise the other deployment's logout of user-456 leaves this
+    // deployment's session of user-456 alone.
+    let out = elsewhere
+        .logout_with(&LogoutSpec::claims(json!({"sub": "user-456"})))
+        .await;
+    assert_eq!(out.status, StatusCode::OK);
+    assert!(alive(&here, &mut other_user).await);
+}
+
+#[tokio::test]
+async fn backchannel_a_login_after_the_logout_survives_it() {
+    let rp = Rp::start(Opts::backchannel()).await;
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, Some("sid-1")).await;
+    let out = rp
+        .logout_with(&LogoutSpec::claims(json!({"sub": SUB})))
+        .await;
+    assert_eq!(out.status, StatusCode::OK);
+    assert!(!alive(&rp, &mut b).await);
+
+    // The user signs in again. The marker is older than this session.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    rp.login_as(&mut b, SUB, Some("sid-9")).await;
+    for _ in 0..3 {
+        assert!(alive(&rp, &mut b).await);
+    }
+}
+
+#[tokio::test]
+async fn backchannel_a_session_the_op_gave_no_sid_ends_by_a_token_that_names_its_user() {
+    let rp = Rp::start(Opts::backchannel()).await;
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, None).await;
+    // A token with only a sid names nobody this session can be matched to.
+    let out = rp
+        .logout_with(&LogoutSpec::claims(json!({"sid": "sid-1", "sub": null})))
+        .await;
+    assert_eq!(out.status, StatusCode::OK);
+    assert!(alive(&rp, &mut b).await);
+    let out = rp
+        .logout_with(&LogoutSpec::claims(json!({"sub": SUB})))
+        .await;
+    assert_eq!(out.status, StatusCode::OK);
+    assert!(!alive(&rp, &mut b).await);
+}
+
+#[tokio::test]
+async fn backchannel_2_7_a_user_already_logged_out_is_a_success() {
+    let rp = Rp::start(Opts::backchannel()).await;
+    for claims in [
+        json!({"sub": "nobody-here"}),
+        json!({"sid": "no-such-session", "sub": null}),
+    ] {
+        let out = rp.logout_with(&LogoutSpec::claims(claims.clone())).await;
+        assert_eq!(out.status, StatusCode::OK, "{claims}: {}", out.body);
+        assert!(no_store(&out));
+    }
+    // A user whose session the RP itself ended is just as done.
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, Some("sid-1")).await;
+    assert_eq!(
+        b.submit(&rp.url("/auth/logout")).await.status,
+        StatusCode::SEE_OTHER
+    );
+    let out = rp
+        .logout_with(&LogoutSpec::claims(json!({"sid": "sid-1"})))
+        .await;
+    assert_eq!(out.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn backchannel_a_replayed_token_only_logs_out_again() {
+    let rp = Rp::start(Opts::backchannel()).await;
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, Some("sid-1")).await;
+
+    // A sid names one OP session, and a new login is another: replaying the
+    // token cannot touch it.
+    let by_sid = rp
+        .op
+        .logout_token(&LogoutSpec::claims(json!({"sid": "sid-1", "sub": null})));
+    assert_eq!(rp.backchannel_logout(&by_sid).await.status, StatusCode::OK);
+    assert!(!alive(&rp, &mut b).await);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    rp.login_as(&mut b, SUB, Some("sid-2")).await;
+    assert_eq!(rp.backchannel_logout(&by_sid).await.status, StatusCode::OK);
+    assert!(
+        alive(&rp, &mut b).await,
+        "a replayed sid token left a newer session alone"
+    );
+
+    // A sub names the user, and there is no jti store (the check is optional
+    // in §2.6): until it expires, a captured token logs the user out again.
+    // That is the whole of what a replay does.
+    let by_sub = rp.op.logout_token(&LogoutSpec::claims(json!({"sub": SUB})));
+    assert_eq!(rp.backchannel_logout(&by_sub).await.status, StatusCode::OK);
+    assert!(!alive(&rp, &mut b).await);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    rp.login_as(&mut b, SUB, Some("sid-3")).await;
+    assert_eq!(rp.backchannel_logout(&by_sub).await.status, StatusCode::OK);
+    assert!(!alive(&rp, &mut b).await);
+}
+
+#[tokio::test]
+async fn backchannel_off_mounts_no_route_and_reads_no_markers() {
+    let store = Arc::new(Markers::default());
+    let rp = Rp::start(Opts {
+        store: Some(store.clone()),
+        ..Opts::default()
+    })
+    .await;
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, Some("sid-1")).await;
+    for _ in 0..3 {
+        assert!(alive(&rp, &mut b).await);
+        assert_eq!(b.get(&rp.url("/me")).await.status, StatusCode::OK);
+    }
+    let out = rp.logout_with(&LogoutSpec::default()).await;
+    assert_eq!(out.status, StatusCode::NOT_FOUND);
+    assert!(alive(&rp, &mut b).await);
+    assert_eq!(store.reads.load(Ordering::SeqCst), 0, "no marker was read");
+    assert_eq!(rp.op.jwks_hits(), 1, "and the OP's keys were not touched");
+}
+
+#[tokio::test]
+async fn backchannel_on_reads_the_markers_once_per_session_read() {
+    let store = Arc::new(Markers::default());
+    let rp = Rp::start(markers_opts(&store)).await;
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, Some("sid-1")).await;
+    assert_eq!(store.reads.load(Ordering::SeqCst), 0, "a login reads none");
+    for n in 1..=3 {
+        assert!(alive(&rp, &mut b).await);
+        assert_eq!(
+            store.reads.load(Ordering::SeqCst),
+            n,
+            "one call, for sid and sub together"
+        );
+    }
+    // Nobody logged in, nothing to look up.
+    let mut anonymous = Browser::new();
+    assert!(!alive(&rp, &mut anonymous).await);
+    assert_eq!(store.reads.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn backchannel_with_a_session_in_a_cookie_is_a_configuration_error() {
+    let op = FakeOp::start(ClientAuth::Basic, true).await;
+    let config = Config::new(
+        &op.issuer,
+        CLIENT_ID,
+        CLIENT_SECRET,
+        "http://127.0.0.1:1/auth/callback",
+    )
+    .unwrap()
+    .backchannel_logout(true);
+    let result = Bff::discover(config.clone(), CookieKeys::new(KEY_A, [])).await;
+    assert!(
+        matches!(
+            result,
+            Err(ProviderError::Config(
+                ConfigError::BackchannelLogoutNeedsStore
+            ))
+        ),
+        "{:?}",
+        result.err()
+    );
+    assert_eq!(
+        op.jwks_hits(),
+        0,
+        "refused before the OP was asked anything"
+    );
+    // With a store, the same config is fine.
+    assert!(
+        Bff::discover(config, Arc::new(MemoryStore::new()))
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn backchannel_an_op_that_does_not_advertise_it_is_not_refused() {
+    let op = FakeOp::start(ClientAuth::Basic, true).await;
+    op.set(|b| b.discovery_patch = json!({"backchannel_logout_supported": null}));
+    let rp = Rp::start_on(op, Opts::backchannel()).await;
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, Some("sid-1")).await;
+    let out = rp
+        .logout_with(&LogoutSpec::claims(json!({"sid": "sid-1"})))
+        .await;
+    assert_eq!(out.status, StatusCode::OK);
+    assert!(!alive(&rp, &mut b).await);
+}
+
+#[tokio::test]
+async fn backchannel_a_store_that_cannot_be_read_never_reads_as_not_ended() {
+    let store = Arc::new(Markers::default());
+    let rp = Rp::start(markers_opts(&store)).await;
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, Some("sid-1")).await;
+    for (what, on) in [
+        ("fails", &store.fail_reads),
+        ("answers short", &store.short_answer),
+    ] {
+        on.store(true, Ordering::SeqCst);
+        let out = b.get(&rp.url("/auth/session")).await;
+        assert_eq!(
+            out.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the store {what}"
+        );
+        assert!(no_store(&out));
+        assert_eq!(
+            b.get(&rp.url("/me")).await.status,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        on.store(false, Ordering::SeqCst);
+    }
+    assert!(alive(&rp, &mut b).await);
+}
+
+#[tokio::test]
+async fn backchannel_a_marker_that_could_not_be_written_is_not_a_success() {
+    let store = Arc::new(Markers::default());
+    let rp = Rp::start(markers_opts(&store)).await;
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, Some("sid-1")).await;
+    let token = rp
+        .op
+        .logout_token(&LogoutSpec::claims(json!({"sid": "sid-1"})));
+
+    store.fail_writes.store(true, Ordering::SeqCst);
+    let out = rp.backchannel_logout(&token).await;
+    assert_eq!(out.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(no_store(&out));
+    assert!(alive(&rp, &mut b).await, "nothing was ended");
+
+    // The OP tries again, and this time it takes.
+    store.fail_writes.store(false, Ordering::SeqCst);
+    assert_eq!(rp.backchannel_logout(&token).await.status, StatusCode::OK);
+    assert!(!alive(&rp, &mut b).await);
+}
+
+#[tokio::test]
+async fn backchannel_ending_a_session_does_not_log_the_user_out_of_the_op() {
+    // The RP ends its own sessions and nothing else: no call back to the OP.
+    let rp = Rp::start(Opts::backchannel()).await;
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, Some("sid-1")).await;
+    let before = (
+        rp.op.token_requests().len(),
+        rp.op.authorize_requests().len(),
+    );
+    rp.logout_with(&LogoutSpec::claims(json!({"sid": "sid-1"})))
+        .await;
+    assert!(!alive(&rp, &mut b).await);
+    assert_eq!(
+        (
+            rp.op.token_requests().len(),
+            rp.op.authorize_requests().len()
+        ),
+        before
+    );
+}
+
+#[tokio::test]
+async fn backchannel_a_marker_of_another_client_of_the_same_op_ends_nothing_here() {
+    // Two RPs of one OP (two client ids) in one store: the key holds the
+    // client id, so a marker written for the other one is not found here.
+    let store = Arc::new(Markers::default());
+    let rp = Rp::start(markers_opts(&store)).await;
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, Some("sid-1")).await;
+    let marker = LogoutMarker {
+        logged_out_at: UnixMillis::now().after(Duration::from_secs(60)),
+        expires_at: UnixMillis::now().after(Duration::from_secs(3600)),
+    };
+    let deployment = |client_id: &str| Deployment {
+        issuer: rp.op.issuer.clone(),
+        client_id: client_id.to_owned(),
+    };
+    for kind_and_value in [(LogoutKind::Sub, SUB), (LogoutKind::Sid, "sid-1")] {
+        let (kind, value) = kind_and_value;
+        let other = LogoutKey::of(&deployment("another-client"), kind, value);
+        store.put_logout(&other, marker).await.unwrap();
+    }
+    assert!(alive(&rp, &mut b).await);
+
+    // The same markers under this client's id end it: the check is live.
+    let ours = LogoutKey::of(&deployment(CLIENT_ID), LogoutKind::Sub, SUB);
+    store.put_logout(&ours, marker).await.unwrap();
+    assert!(!alive(&rp, &mut b).await);
+}
+
+// Findings of the adversarial review, each a way an OP-ended session stayed
+// alive.
+
+#[tokio::test]
+async fn backchannel_a_login_in_flight_when_the_op_ends_the_users_sessions_is_ended() {
+    let rp = Rp::start(Opts::backchannel()).await;
+    let mut b = Browser::new();
+    rp.op.set(|op| {
+        op.sub = SUB.to_owned();
+        op.claims_patch = json!({ "sid": null });
+    });
+    // The user authenticated at the OP, and the code is on its way back...
+    let (_, callback) = rp.begin(&mut b, None).await;
+    // ...when the OP ends every session of the user.
+    let out = rp
+        .logout_with(&LogoutSpec::claims(json!({"sub": SUB, "sid": null})))
+        .await;
+    assert_eq!(out.status, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    // The callback lands after the logout. The login began before it, so
+    // the session it makes is one the OP ended.
+    let done = b.get(&callback).await;
+    assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+    assert!(!alive(&rp, &mut b).await);
+}
+
+#[tokio::test]
+async fn backchannel_once_every_instance_runs_a_shorter_session_ttl_an_ended_session_stays_ended() {
+    // A rolling deploy that shortens session_ttl: the session was made by an
+    // instance on the old, longer lifetime, the marker is written by one on
+    // the new, shorter one and expires with it.
+    let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+    let long = Opts {
+        store: Some(store.clone()),
+        backchannel_logout: true,
+        session_ttl: Some(Duration::from_secs(3600)),
+        ..Opts::default()
+    };
+    let short = Opts {
+        session_ttl: Some(Duration::from_secs(1)),
+        ..long.clone()
+    };
+    let old = Rp::start(long).await;
+    let new = Rp::start_on(old.op.clone(), short).await;
+    let mut b = Browser::new();
+    old.login_as(&mut b, SUB, Some("sid-1")).await;
+    let out = new
+        .logout_with(&LogoutSpec::claims(json!({"sub": SUB})))
+        .await;
+    assert_eq!(out.status, StatusCode::OK);
+    // No read in between (a read of an ended session deletes it), until the
+    // marker has expired.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    // The rollout is over: the instance reading it runs the shorter lifetime.
+    let id = b
+        .cookie(&old.url("/"), Mode::Store.session_cookie())
+        .unwrap();
+    b.set_cookie(&new.url("/"), Mode::Store.session_cookie(), &id);
+    assert!(
+        !alive(&new, &mut b).await,
+        "the session came back once the marker expired"
+    );
+}
+
+#[tokio::test]
+async fn backchannel_a_session_without_an_op_sid_is_ended_by_a_token_with_a_sid_and_its_sub() {
+    let rp = Rp::start(Opts::backchannel()).await;
+    let (mut no_sid, mut other_sid) = (Browser::new(), Browser::new());
+    rp.login_as(&mut no_sid, SUB, None).await;
+    rp.login_as(&mut other_sid, SUB, Some("sid-2")).await;
+    // The OP ended one of the user's sessions. Which OP session the one
+    // without an op_sid belongs to is unknown, so it may be this one.
+    let out = rp
+        .logout_with(&LogoutSpec::claims(json!({"sid": "sid-9", "sub": SUB})))
+        .await;
+    assert_eq!(out.status, StatusCode::OK);
+    assert!(!alive(&rp, &mut no_sid).await);
+    assert!(
+        alive(&rp, &mut other_sid).await,
+        "a session the OP named with another sid is still on"
+    );
+}
+
+#[tokio::test]
+async fn backchannel_a_session_stored_before_the_upgrade_is_ended_by_a_token_with_a_sid_and_its_sub()
+ {
+    let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+    let rp = Rp::start(Opts {
+        store: Some(store.clone()),
+        backchannel_logout: true,
+        ..Opts::default()
+    })
+    .await;
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, Some("sid-1")).await;
+    // Rewrite it as 0.1.0 stored it: no op_sid and no created_at.
+    let id = b
+        .cookie(&rp.url("/"), Mode::Store.session_cookie())
+        .unwrap();
+    let id = SessionId::parse(&id).unwrap();
+    let mut json = serde_json::to_value(store.get_session(&id).await.unwrap().unwrap()).unwrap();
+    for field in ["op_sid", "created_at"] {
+        json.as_object_mut().unwrap().remove(field);
+    }
+    store
+        .put_session(&id, serde_json::from_value(json).unwrap())
+        .await
+        .unwrap();
+    assert!(alive(&rp, &mut b).await);
+
+    // The token as oidc-provider and Keycloak send it: a sid and a sub.
+    let out = rp
+        .logout_with(&LogoutSpec::claims(json!({"sid": "sid-1", "sub": SUB})))
+        .await;
+    assert_eq!(out.status, StatusCode::OK);
+    assert!(!alive(&rp, &mut b).await);
+}
+
+#[tokio::test]
+async fn backchannel_logout_of_a_session_the_op_ended_sends_no_id_token_hint() {
+    let rp = Rp::start(Opts::backchannel()).await;
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, Some("sid-1")).await;
+    let out = rp
+        .logout_with(&LogoutSpec::claims(json!({"sid": "sid-1"})))
+        .await;
+    assert_eq!(out.status, StatusCode::OK);
+    let out = b.submit(&rp.url("/auth/logout")).await;
+    assert_eq!(out.status, StatusCode::SEE_OTHER);
+    assert!(
+        !query(&out.location()).contains_key("id_token_hint"),
+        "{}",
+        out.location()
+    );
 }

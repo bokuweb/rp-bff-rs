@@ -15,8 +15,9 @@ use async_trait::async_trait;
 use axum::http::StatusCode;
 use common::*;
 use rp_bff::{
-    Bff, ClientAuth, Config, Deployment, LoginKey, LoginState, MemoryStore, PendingLogin,
-    ProviderError, ReturnTo, Session, SessionId, SessionStore, StoreError, UnixMillis,
+    Bff, ClientAuth, Config, Deployment, LoginKey, LoginState, LogoutKey, LogoutMarker,
+    MemoryStore, PendingLogin, ProviderError, ReturnTo, Session, SessionId, SessionStore,
+    StoreError, UnixMillis,
 };
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -632,6 +633,8 @@ fn debug_output_of_logins_and_sessions_holds_no_secret() {
         access_token_expires_at: None,
         expires_at: UnixMillis(0),
         auth_time: None,
+        op_sid: None,
+        created_at: UnixMillis(0),
     };
     let id = SessionId::generate();
     let state = LoginState::generate();
@@ -696,6 +699,9 @@ struct Recording {
 
 #[async_trait]
 impl SessionStore for Recording {
+    fn keeps_logout_markers(&self) -> bool {
+        self.inner.keeps_logout_markers()
+    }
     async fn put_login(&self, key: &LoginKey, login: PendingLogin) -> Result<(), StoreError> {
         self.logins.lock().unwrap().push(login.expires_at);
         self.inner.put_login(key, login).await
@@ -712,6 +718,15 @@ impl SessionStore for Recording {
     }
     async fn delete_session(&self, id: &SessionId) -> Result<(), StoreError> {
         self.inner.delete_session(id).await
+    }
+    async fn put_logout(&self, key: &LogoutKey, marker: LogoutMarker) -> Result<(), StoreError> {
+        self.inner.put_logout(key, marker).await
+    }
+    async fn get_logouts(
+        &self,
+        keys: &[LogoutKey],
+    ) -> Result<Vec<Option<LogoutMarker>>, StoreError> {
+        self.inner.get_logouts(keys).await
     }
 }
 
@@ -906,6 +921,9 @@ impl Failing {
 
 #[async_trait]
 impl SessionStore for Failing {
+    fn keeps_logout_markers(&self) -> bool {
+        self.inner.keeps_logout_markers()
+    }
     async fn put_login(&self, key: &LoginKey, login: PendingLogin) -> Result<(), StoreError> {
         self.check()?;
         self.inner.put_login(key, login).await
@@ -925,6 +943,17 @@ impl SessionStore for Failing {
     async fn delete_session(&self, id: &SessionId) -> Result<(), StoreError> {
         self.check()?;
         self.inner.delete_session(id).await
+    }
+    async fn put_logout(&self, key: &LogoutKey, marker: LogoutMarker) -> Result<(), StoreError> {
+        self.check()?;
+        self.inner.put_logout(key, marker).await
+    }
+    async fn get_logouts(
+        &self,
+        keys: &[LogoutKey],
+    ) -> Result<Vec<Option<LogoutMarker>>, StoreError> {
+        self.check()?;
+        self.inner.get_logouts(keys).await
     }
 }
 
@@ -1259,5 +1288,712 @@ async fn a_malformed_auth_time_is_rejected_whatever_the_login_asked(mode) {
         let rp = Rp::start(Opts::mode(mode)).await;
         id_token_is_rejected(&rp, |b| b.claims_patch = json!({"auth_time": bad})).await;
     }
+}
+}
+
+// Back-Channel Logout 1.0, RP side (§2.4 to §2.8, §4). The tests named
+// `backchannel_<section>_` are the rows of docs/security.md.
+
+/// A fresh RP with Back-Channel Logout on and `SUB` logged in under `sid-1`,
+/// sent the token `spec` describes. Gives the RP's answer and whether the
+/// session lives. The default token is a valid one for `SUB`.
+async fn logout_outcome(spec: LogoutSpec) -> (Resp, bool) {
+    logout_outcome_by(|_| spec).await
+}
+
+/// Like `logout_outcome`, with a spec that needs to know the RP (its issuer,
+/// say).
+async fn logout_outcome_by(spec: impl FnOnce(&Rp) -> LogoutSpec) -> (Resp, bool) {
+    let rp = Rp::start(Opts::backchannel()).await;
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, Some("sid-1")).await;
+    let out = rp.logout_with(&spec(&rp)).await;
+    let survived = session_status(&rp, &mut b).await == StatusCode::OK;
+    (out, survived)
+}
+
+/// The OP is told 400 and nothing more, and no session ended.
+fn assert_refused(out: &Resp, survived: bool, what: &dyn std::fmt::Display) {
+    assert_eq!(out.status, StatusCode::BAD_REQUEST, "{what}: {}", out.body);
+    assert_eq!(out.json(), json!({"error": "invalid_request"}), "{what}");
+    assert!(survived, "{what}: a refused token ended a session");
+}
+
+async fn refused(spec: LogoutSpec, what: impl std::fmt::Display) {
+    let (out, survived) = logout_outcome(spec).await;
+    assert_refused(&out, survived, &what);
+}
+
+async fn accepted(spec: LogoutSpec, what: impl std::fmt::Display) {
+    let (out, survived) = logout_outcome(spec).await;
+    assert_eq!(out.status, StatusCode::OK, "{what}: {}", out.body);
+    assert!(!survived, "{what}: the session lives");
+}
+
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[tokio::test]
+async fn backchannel_2_5_the_token_comes_from_a_form_post_with_one_logout_token() {
+    let rp = Rp::start(Opts::backchannel()).await;
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, Some("sid-1")).await;
+    let url = rp.url("/auth/backchannel-logout");
+    let token = rp.op.logout_token(&LogoutSpec::default());
+    let form = "application/x-www-form-urlencoded";
+    let post = |ct: Option<&'static str>, body: String| {
+        let url = url.clone();
+        async move { post_body(&url, ct, &body).await }
+    };
+
+    for (what, ct, body) in [
+        ("no content type", None, format!("logout_token={token}")),
+        (
+            "a form body labelled text/plain",
+            Some("text/plain"),
+            format!("logout_token={token}"),
+        ),
+        (
+            "a form body labelled JSON",
+            Some("application/json"),
+            format!("logout_token={token}"),
+        ),
+        (
+            "a JSON body",
+            Some("application/json"),
+            json!({"logout_token": token}).to_string(),
+        ),
+        ("the token alone", Some("application/jwt"), token.clone()),
+        (
+            "multipart",
+            Some("multipart/form-data; boundary=x"),
+            format!(
+                "--x\r\nContent-Disposition: form-data; name=\"logout_token\"\r\n\r\n{token}\r\n--x--\r\n"
+            ),
+        ),
+        ("no parameter", Some(form), String::new()),
+        ("another parameter", Some(form), format!("token={token}")),
+        ("an empty token", Some(form), "logout_token=".to_owned()),
+        (
+            "the token twice",
+            Some(form),
+            format!("logout_token={token}&logout_token={token}"),
+        ),
+        (
+            "two tokens",
+            Some(form),
+            format!("logout_token={token}&logout_token=x"),
+        ),
+        (
+            "a token past the size limit",
+            Some(form),
+            format!("logout_token={token}&pad={}", "x".repeat(70_000)),
+        ),
+    ] {
+        let out = post(ct, body).await;
+        assert_refused(&out, alive_after(&rp, &mut b).await, &what);
+    }
+    // The query string is not the body.
+    let out = post_body(&format!("{url}?logout_token={token}"), Some(form), "").await;
+    assert_refused(
+        &out,
+        alive_after(&rp, &mut b).await,
+        &"the token in the query",
+    );
+
+    // Other parameters beside the token are ignored, and the content type may
+    // carry a charset.
+    let out = post(
+        Some("application/x-www-form-urlencoded; charset=UTF-8"),
+        format!("x=1&logout_token={token}&y=2"),
+    )
+    .await;
+    assert_eq!(out.status, StatusCode::OK, "{}", out.body);
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::UNAUTHORIZED);
+}
+
+async fn alive_after(rp: &Rp, b: &mut Browser) -> bool {
+    session_status(rp, b).await == StatusCode::OK
+}
+
+#[tokio::test]
+async fn backchannel_2_5_only_post_is_served() {
+    let rp = Rp::start(Opts::backchannel()).await;
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, Some("sid-1")).await;
+    let token = rp.op.logout_token(&LogoutSpec::default());
+    let url = format!(
+        "{}?logout_token={token}",
+        rp.url("/auth/backchannel-logout")
+    );
+    for method in [
+        reqwest::Method::GET,
+        reqwest::Method::PUT,
+        reqwest::Method::DELETE,
+        reqwest::Method::PATCH,
+    ] {
+        let out = send_body(
+            method.clone(),
+            &url,
+            Some("application/x-www-form-urlencoded"),
+            &format!("logout_token={token}"),
+        )
+        .await;
+        assert_eq!(out.status, StatusCode::METHOD_NOT_ALLOWED, "{method}");
+    }
+    assert!(alive_after(&rp, &mut b).await);
+}
+
+#[tokio::test]
+async fn backchannel_2_6_a_token_the_op_did_not_sign_is_refused() {
+    // Signed by a key the OP never published, claiming the published kid.
+    refused(
+        LogoutSpec {
+            signing_key: 1,
+            header: json!({"kid": "k1"}),
+            ..LogoutSpec::default()
+        },
+        "a bad signature",
+    )
+    .await;
+    // The alg-confusion forgery: HS256 keyed with the client secret.
+    refused(
+        LogoutSpec {
+            signer: Signer::ClientSecret,
+            ..LogoutSpec::default()
+        },
+        "HS256 with the client secret",
+    )
+    .await;
+    // Claims that are not UTF-8, signed properly.
+    refused(
+        LogoutSpec {
+            payload_bytes: Some((SUB.as_bytes().to_vec(), b"user-\xff".to_vec())),
+            ..LogoutSpec::default()
+        },
+        "a payload that is not UTF-8",
+    )
+    .await;
+    // §4: only the signature keeps anyone from logging a user out. A payload
+    // swapped under a signature made for another one.
+    let rp = Rp::start(Opts::backchannel()).await;
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, Some("sid-1")).await;
+    let harmless = rp
+        .op
+        .logout_token(&LogoutSpec::claims(json!({"sub": "someone-else"})));
+    let forged_payload = rp
+        .op
+        .logout_token(&LogoutSpec::claims(json!({"sid": "sid-1"})));
+    let [header, _, signature] = harmless.split('.').collect::<Vec<_>>()[..] else {
+        panic!()
+    };
+    let swapped = format!(
+        "{header}.{}.{signature}",
+        forged_payload.split('.').nth(1).unwrap()
+    );
+    let out = rp.backchannel_logout(&swapped).await;
+    assert_refused(&out, alive_after(&rp, &mut b).await, &"a swapped payload");
+    // A token that is not a compact JWS at all.
+    for junk in [
+        "".to_owned(),
+        "a".to_owned(),
+        "a.b".to_owned(),
+        "a.b.c".to_owned(),
+        "a.b.c.d".to_owned(),
+        "..".to_owned(),
+        format!("{harmless}."),
+        format!(".{harmless}"),
+        format!("{harmless}="),
+        harmless.replacen('.', "=.", 1),
+        harmless.replace('.', ".."),
+        format!("Bearer {harmless}"),
+        format!("{harmless} "),
+    ] {
+        let out = rp.backchannel_logout(&junk).await;
+        assert_refused(
+            &out,
+            alive_after(&rp, &mut b).await,
+            &format!("junk {junk:.30?}"),
+        );
+    }
+}
+
+#[tokio::test]
+async fn backchannel_2_6_alg_none_is_never_accepted() {
+    refused(
+        LogoutSpec {
+            signer: Signer::Unsigned,
+            ..LogoutSpec::default()
+        },
+        "an unsigned token",
+    )
+    .await;
+    // `none` in any spelling, over a signature that would verify.
+    for alg in ["none", "None", "NONE", "nOnE", ""] {
+        refused(
+            LogoutSpec::header(json!({ "alg": alg })),
+            format!("alg {alg:?}"),
+        )
+        .await;
+    }
+    // Missing, or not a string.
+    for alg in [json!(null), json!(0), json!(["RS256"]), json!({})] {
+        refused(
+            LogoutSpec::header(json!({ "alg": alg })),
+            format!("alg {alg}"),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn backchannel_2_6_only_rs256_is_accepted_as_for_id_tokens() {
+    for alg in [
+        "RS384", "RS512", "PS256", "ES256", "EdDSA", "HS256", "HS512", "rs256", "RS256 ",
+    ] {
+        refused(
+            LogoutSpec::header(json!({ "alg": alg })),
+            format!("alg {alg:?}"),
+        )
+        .await;
+    }
+    accepted(LogoutSpec::default(), "RS256").await;
+}
+
+#[tokio::test]
+async fn backchannel_2_6_a_token_does_not_choose_its_own_key() {
+    // Signed by key 1, which the OP's JWKS does not hold, with headers that
+    // point at it.
+    let rp = Rp::start(Opts::backchannel()).await;
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, Some("sid-1")).await;
+    let jku = format!("{}/attacker-jwks", rp.op.issuer);
+    let spec = LogoutSpec {
+        signing_key: 1,
+        header: json!({ "jku": jku, "jwk": rp.op.jwk(1), "x5u": jku, "kid": null }),
+        ..LogoutSpec::default()
+    };
+    let out = rp.logout_with(&spec).await;
+    assert_refused(&out, alive_after(&rp, &mut b).await, &"jku, jwk and x5u");
+    assert_eq!(rp.op.attacker_jwks_hits(), 0, "the jku URL was fetched");
+}
+
+#[tokio::test]
+async fn backchannel_2_6_a_critical_extension_or_a_content_type_is_refused() {
+    for header in [
+        json!({"crit": ["exp"]}),
+        json!({"crit": []}),
+        json!({"crit": ["b64"], "b64": false}),
+        json!({"cty": "JWT"}),
+        json!({"cty": "logout+jwt"}),
+    ] {
+        refused(LogoutSpec::header(header.clone()), format!("{header}")).await;
+    }
+}
+
+#[tokio::test]
+async fn backchannel_2_6_a_token_signed_by_a_key_the_op_just_published_is_found_with_one_refetch() {
+    let rp = Rp::start(Opts::backchannel()).await;
+    let mut browsers: Vec<Browser> = (0..6).map(|_| Browser::new()).collect();
+    for (i, b) in browsers.iter_mut().enumerate() {
+        rp.login_as(b, &format!("user-{i}"), Some(&format!("sid-{i}")))
+            .await;
+    }
+    assert_eq!(rp.op.jwks_hits(), 1);
+
+    // The OP rotates to key 1 (kid k2), and tells every session's RP at once.
+    rp.op.set(|b| b.jwks_keys = vec![1]);
+    let tokens: Vec<String> = (0..6)
+        .map(|i| {
+            rp.op.logout_token(&LogoutSpec {
+                claims: json!({ "sub": format!("user-{i}") }),
+                signing_key: 1,
+                ..LogoutSpec::default()
+            })
+        })
+        .collect();
+    let url = rp.url("/auth/backchannel-logout");
+    let mut sends = tokio::task::JoinSet::new();
+    for token in tokens {
+        let url = url.clone();
+        sends.spawn(async move {
+            let body = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("logout_token", &token)
+                .finish();
+            post_body(&url, Some("application/x-www-form-urlencoded"), &body)
+                .await
+                .status
+        });
+    }
+    while let Some(status) = sends.join_next().await {
+        assert_eq!(status.unwrap(), StatusCode::OK);
+    }
+    assert_eq!(
+        rp.op.jwks_hits(),
+        2,
+        "discovery, then one refetch for all six"
+    );
+    for b in &mut browsers {
+        assert!(!alive_after(&rp, b).await);
+    }
+}
+
+#[tokio::test]
+async fn backchannel_2_6_a_stream_of_unknown_keys_makes_the_rp_fetch_the_jwks_once_a_minute() {
+    let rp = Rp::start(Opts::backchannel()).await;
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, Some("sid-1")).await;
+    assert_eq!(rp.op.jwks_hits(), 1);
+    for i in 0..30 {
+        let out = rp
+            .logout_with(&LogoutSpec::header(json!({ "kid": format!("junk-{i}") })))
+            .await;
+        assert_refused(&out, alive_after(&rp, &mut b).await, &format!("junk-{i}"));
+    }
+    assert_eq!(
+        rp.op.jwks_hits(),
+        2,
+        "discovery, then one refetch for thirty tokens"
+    );
+
+    // The price of the limit: a key the OP publishes in the next minute is
+    // not looked for until the minute is over. (The token is refused, so the
+    // OP can send it again.) ID tokens are not held back by it.
+    rp.op.set(|b| b.jwks_keys = vec![0, 1]);
+    let out = rp
+        .logout_with(&LogoutSpec {
+            signing_key: 1,
+            ..LogoutSpec::default()
+        })
+        .await;
+    assert_refused(
+        &out,
+        alive_after(&rp, &mut b).await,
+        &"a new key inside the minute",
+    );
+    assert_eq!(rp.op.jwks_hits(), 2);
+    let mut again = Browser::new();
+    rp.login_as(&mut again, "user-2", None).await;
+}
+
+#[tokio::test]
+async fn backchannel_2_6_iss_aud_iat_and_exp_are_validated_as_in_an_id_token() {
+    let now = unix_secs();
+    let (out, survived) =
+        logout_outcome_by(|rp| LogoutSpec::claims(json!({ "iss": format!("{}/", rp.op.issuer) })))
+            .await;
+    assert_refused(&out, survived, &"a trailing slash on iss");
+    let (out, survived) =
+        logout_outcome_by(|rp| LogoutSpec::claims(json!({ "iss": rp.op.issuer.to_uppercase() })))
+            .await;
+    assert_refused(&out, survived, &"iss in another case");
+    for (what, claims) in [
+        ("another issuer", json!({"iss": "http://evil.example"})),
+        ("no iss", json!({"iss": null})),
+        ("another audience", json!({"aud": "another-client"})),
+        ("no aud", json!({"aud": null})),
+        (
+            "an untrusted extra audience",
+            json!({"aud": [CLIENT_ID, "another-client"]}),
+        ),
+        (
+            "several audiences and no azp",
+            json!({"aud": [CLIENT_ID, CLIENT_ID]}),
+        ),
+        (
+            "an azp that is another client",
+            json!({"azp": "another-client"}),
+        ),
+        ("no iat", json!({"iat": null})),
+        ("an iat that is a string", json!({"iat": "now"})),
+        ("no exp", json!({"exp": null})),
+        ("an exp that is a string", json!({"exp": "soon"})),
+        ("an exp long past", json!({"exp": 1_000_000_000})),
+        ("an exp that is now", json!({"exp": now})),
+    ] {
+        refused(LogoutSpec::claims(claims), what).await;
+    }
+    for (what, claims) in [
+        (
+            "several audiences with a matching azp",
+            json!({"aud": [CLIENT_ID, CLIENT_ID], "azp": CLIENT_ID}),
+        ),
+        ("an exp an hour ahead", json!({"exp": now + 3600})),
+        ("an iat in the past", json!({"iat": 1_700_000_000})),
+    ] {
+        accepted(LogoutSpec::claims(claims), what).await;
+    }
+}
+
+#[tokio::test]
+async fn backchannel_2_6_a_token_needs_a_sub_or_a_sid_and_each_must_be_a_string() {
+    refused(
+        LogoutSpec::claims(json!({"sub": null})),
+        "neither sub nor sid",
+    )
+    .await;
+    for bad in [json!(""), json!(5), json!(["u"]), json!(true)] {
+        refused(
+            LogoutSpec::claims(json!({"sub": bad})),
+            format!("sub {bad}"),
+        )
+        .await;
+        refused(
+            LogoutSpec::claims(json!({"sid": bad, "sub": null})),
+            format!("sid {bad}"),
+        )
+        .await;
+        refused(
+            LogoutSpec::claims(json!({"sid": bad})),
+            format!("sid {bad} beside a good sub"),
+        )
+        .await;
+    }
+    accepted(
+        LogoutSpec::claims(json!({"sub": null, "sid": "sid-1"})),
+        "a sid alone",
+    )
+    .await;
+    accepted(LogoutSpec::claims(json!({"sub": SUB})), "a sub alone").await;
+}
+
+#[tokio::test]
+async fn backchannel_2_6_a_token_needs_the_backchannel_logout_event() {
+    for (what, events) in [
+        ("no events", json!(null)),
+        ("events that is a list", json!([BACKCHANNEL_LOGOUT_EVENT])),
+        ("events that is a string", json!(BACKCHANNEL_LOGOUT_EVENT)),
+        ("an empty events", json!({})),
+        ("another event", json!({"http://schemas.example/other": {}})),
+        ("a null event", json!({ BACKCHANNEL_LOGOUT_EVENT: null })),
+        ("a true event", json!({ BACKCHANNEL_LOGOUT_EVENT: true })),
+        ("a list event", json!({ BACKCHANNEL_LOGOUT_EVENT: [] })),
+    ] {
+        refused(LogoutSpec::claims(json!({ "events": events })), what).await;
+    }
+}
+
+#[tokio::test]
+async fn backchannel_2_6_a_token_with_a_nonce_is_refused() {
+    // (A `null` nonce is covered by `src/flow.rs`: the harness drops a `null`.)
+    for nonce in [json!("n"), json!(""), json!(0), json!(false)] {
+        refused(
+            LogoutSpec::claims(json!({ "nonce": nonce })),
+            format!("nonce {nonce}"),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn backchannel_2_6_the_jose_typ_is_checked_but_not_required() {
+    for typ in [
+        "logout+jwt",
+        "application/logout+jwt",
+        "Logout+JWT",
+        "JWT",
+        "jwt",
+    ] {
+        accepted(
+            LogoutSpec::header(json!({ "typ": typ })),
+            format!("typ {typ}"),
+        )
+        .await;
+    }
+    accepted(LogoutSpec::header(json!({ "typ": null })), "no typ").await;
+    for typ in ["at+jwt", "secevent+jwt", "JOSE", "", "logout+jwt;x=1"] {
+        refused(
+            LogoutSpec::header(json!({ "typ": typ })),
+            format!("typ {typ:?}"),
+        )
+        .await;
+    }
+    for typ in [json!(5), json!(["JWT"])] {
+        refused(
+            LogoutSpec::header(json!({ "typ": typ })),
+            format!("typ {typ}"),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn backchannel_2_4_a_claim_the_rp_does_not_know_is_ignored() {
+    accepted(
+        LogoutSpec::claims(json!({
+            "x-unknown": {"deep": [1, null, "x"]},
+            "jti": null,
+            "events": { BACKCHANNEL_LOGOUT_EVENT: {"extra": 1}, "http://schemas.example/other": [] },
+        })),
+        "unknown claims and events",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn backchannel_2_6_an_id_token_is_not_a_logout_token() {
+    // The real artifact: the ID token the OP issued for this very session.
+    let rp = Rp::start(Opts::backchannel()).await;
+    let mut b = Browser::new();
+    rp.login_as(&mut b, SUB, Some("sid-1")).await;
+    let id_token = rp.op.last_id_token();
+    let out = rp.backchannel_logout(&id_token).await;
+    assert_refused(&out, alive_after(&rp, &mut b).await, &"an ID token");
+}
+
+#[tokio::test]
+async fn backchannel_2_8_a_refusal_is_a_bare_400_that_says_nothing_of_why() {
+    let (out, survived) = logout_outcome(LogoutSpec::claims(json!({"exp": 1_000_000_000}))).await;
+    assert_refused(&out, survived, &"an expired token");
+    assert_eq!(out.body, r#"{"error":"invalid_request"}"#);
+    let header = |name: &str| {
+        out.headers
+            .get(name)
+            .map(|v| v.to_str().unwrap().to_owned())
+    };
+    assert_eq!(header("cache-control").as_deref(), Some("no-store"));
+    assert!(header("content-type").is_some_and(|ct| ct.starts_with("application/json")));
+    assert!(out.set_cookies().is_empty(), "no cookie in the OP's way");
+    // Every refusal reads the same, whatever the reason.
+    let (other, _) = logout_outcome(LogoutSpec {
+        signer: Signer::Unsigned,
+        ..LogoutSpec::default()
+    })
+    .await;
+    assert_eq!(other.body, out.body);
+}
+
+#[tokio::test]
+async fn backchannel_2_8_success_is_200_with_no_store_and_no_cookie() {
+    let rp = Rp::start(Opts::backchannel()).await;
+    let out = rp.logout_with(&LogoutSpec::default()).await;
+    assert_eq!(out.status, StatusCode::OK);
+    assert_eq!(
+        out.headers
+            .get("cache-control")
+            .map(|v| v.to_str().unwrap()),
+        Some("no-store")
+    );
+    assert!(out.set_cookies().is_empty());
+}
+
+#[tokio::test]
+async fn backchannel_2_4_a_logout_token_is_not_accepted_as_an_id_token() {
+    // The OP's logout token, shaped as far as it can be like an ID token (it
+    // has no `nonce`, and cannot have one): a login finished with it fails.
+    for patch in [
+        json!({"nonce": null, "events": { BACKCHANNEL_LOGOUT_EVENT: {} }, "sid": "sid-1"}),
+        json!({"nonce": null, "events": { BACKCHANNEL_LOGOUT_EVENT: {} }, "jti": "j"}),
+    ] {
+        let rp = Rp::start(Opts::backchannel()).await;
+        id_token_is_rejected(&rp, |b| b.claims_patch = patch).await;
+    }
+}
+
+/// What `tracing` logs on this thread, kept for a test to read. The tests run
+/// on a current-thread runtime, so the RP's tasks log here too.
+#[derive(Clone, Default)]
+struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
+}
+
+impl LogBuf {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+fn capture_logs() -> (LogBuf, tracing::subscriber::DefaultGuard) {
+    let logs = LogBuf::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .finish();
+    (logs, tracing::subscriber::set_default(subscriber))
+}
+
+#[tokio::test]
+async fn backchannel_2_2_an_op_that_does_not_advertise_support_only_gets_a_warning() {
+    let (logs, _guard) = capture_logs();
+    let advertising = Rp::start(Opts::backchannel()).await;
+    assert!(
+        !logs.text().contains("backchannel_logout_supported"),
+        "{}",
+        logs.text()
+    );
+
+    let op = FakeOp::start(ClientAuth::Basic, true).await;
+    op.set(|b| b.discovery_patch = json!({"backchannel_logout_supported": null}));
+    let silent = Rp::start_on(op, Opts::backchannel()).await;
+    assert!(
+        logs.text().contains("backchannel_logout_supported"),
+        "no warning in {:?}",
+        logs.text()
+    );
+    // Both serve the route.
+    for rp in [&advertising, &silent] {
+        let out = rp.logout_with(&LogoutSpec::default()).await;
+        assert_eq!(out.status, StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn backchannel_2_6_the_reason_for_a_refusal_goes_to_the_log_and_nothing_the_sender_chose() {
+    let (logs, _guard) = capture_logs();
+    let rp = Rp::start(Opts::backchannel()).await;
+    let out = rp
+        .logout_with(&LogoutSpec::claims(json!({"exp": 1_000_000_000})))
+        .await;
+    assert_eq!(out.status, StatusCode::BAD_REQUEST);
+    assert!(
+        logs.text().contains("the token has expired"),
+        "{}",
+        logs.text()
+    );
+    assert!(!out.body.contains("expired"), "{}", out.body);
+
+    // A `typ` and an `iss` that try to start a log line of their own.
+    let evil = "x\n2026-12-01 INFO forged line";
+    let out = rp
+        .logout_with(&LogoutSpec {
+            claims: json!({"iss": evil}),
+            header: json!({"typ": evil}),
+            ..LogoutSpec::default()
+        })
+        .await;
+    assert_eq!(out.status, StatusCode::BAD_REQUEST);
+    let logged = logs.text();
+    assert!(logged.contains("back-channel logout refused"), "{logged}");
+    assert!(!logged.contains("forged line"), "{logged}");
+}
+
+both_modes! {
+async fn backchannel_2_2_without_the_option_there_is_no_endpoint_in_either_mode(mode) {
+    let rp = Rp::start(Opts::mode(mode)).await;
+    let mut b = Browser::new();
+    assert_eq!(rp.login(&mut b, None).await.status, StatusCode::SEE_OTHER);
+    let out = rp.logout_with(&LogoutSpec::default()).await;
+    assert_eq!(out.status, StatusCode::NOT_FOUND);
+    assert_eq!(session_status(&rp, &mut b).await, StatusCode::OK);
 }
 }

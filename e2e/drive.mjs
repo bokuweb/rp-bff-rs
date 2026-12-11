@@ -3,9 +3,13 @@
 //   RP_B        optional second instance sharing the session store
 //   REVOCATION  "revoked" (store modes) or "alive" (cookie mode): what a saved
 //               copy of the session cookie does after logout
+//   BACKCHANNEL "1" when the RP serves Back-Channel Logout (store modes): the
+//               user's session is then ended at the OP, not through the RP
 const RP = process.env.RP ?? 'http://localhost:3000';
 const RP_B = process.env.RP_B;
 const REVOCATION = process.env.REVOCATION ?? 'revoked';
+const BACKCHANNEL = process.env.BACKCHANNEL === '1';
+const OP = 'http://localhost:4000';
 const form = { 'content-type': 'application/x-www-form-urlencoded' };
 
 const jar = new Map();
@@ -157,4 +161,50 @@ res = await go(new URL('/session/end/confirm', end).toString(), { method: 'POST'
 let back = loc(res, end);
 while (!back.startsWith(RP)) { res = await go(back); back = loc(res, back); }
 check(back === `${RP}/`, `OP sent the browser back to ${back}`);
+
+if (BACKCHANNEL) {
+  // Back-Channel Logout 1.0. The user's session ends at the OP itself (the
+  // OP's end-session page, not the RP's /auth/logout), and the OP tells the RP
+  // with a logout token. The OP registered only the first instance's
+  // backchannel_logout_uri, so on a shared store the other instance learns of
+  // it through the store.
+  const rps = RP_B ? [RP, RP_B] : [RP];
+  const signIn = async (what) => {
+    jar.clear();
+    res = await go(`${RP}/auth/login?return_to=/`);
+    const cb = await authorize(loc(res, RP));
+    res = await go(cb);
+    check(res.status === 303, `${what}: signed in`);
+    for (const rp of rps) {
+      res = await go(`${rp}/api/me`);
+      check(res.status === 200 && (await res.json()).sub === 'alice', `${what}: /api/me on ${rp} is alice`);
+    }
+    return new Map(jar);
+  };
+  const use = (saved) => { jar.clear(); for (const [k, v] of saved) jar.set(k, v); };
+  const status = async (saved, rp) => { use(saved); return (await go(`${rp}/api/me`)).status; };
+
+  // Two browsers, one user, two sessions at the OP and so two at the RP.
+  const first = await signIn('first browser');
+  const second = await signIn('second browser');
+
+  // End the first browser's session at the OP, as the OP's own page does.
+  use(first);
+  res = await go(`${OP}/session/end`);
+  const opXsrf = ((await res.text()).match(/name="xsrf" value="([^"]+)"/) ?? [])[1];
+  check(res.status === 200 && opXsrf, 'the OP asks to confirm the logout');
+  res = await go(`${OP}/session/end/confirm`, { method: 'POST', headers: form, body: `xsrf=${opXsrf}&logout=yes` });
+  check(res.status >= 300 && res.status < 400, `the OP ended the session -> ${res.status}`);
+
+  for (const rp of rps) {
+    check(await status(first, rp) === 401, `the first browser's session on ${rp} ended by the OP's logout token`);
+    check(await status(second, rp) === 200, `the second browser's session on ${rp} (another OP session) survives`);
+  }
+
+  // The user signs in again: a session made after the logout is not caught by it.
+  const again = await signIn('after the OP logout');
+  for (const rp of rps) {
+    check(await status(again, rp) === 200, `the new session on ${rp} lives`);
+  }
+}
 log('ALL PASS');

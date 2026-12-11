@@ -13,8 +13,8 @@ use cookie::{Cookie, SameSite};
 use tracing::{error, warn};
 
 use crate::{
-    Bff, CallbackError,
-    config::{LOGIN_PATH, LOGOUT_PATH, SESSION_PATH},
+    BackchannelError, Bff, CallbackError,
+    config::{BACKCHANNEL_LOGOUT_PATH, LOGIN_PATH, LOGOUT_PATH, SESSION_PATH},
     cookie::{CookieChange, Presented},
     flow::{self, CallbackQuery},
     reauth::Reauth,
@@ -95,14 +95,20 @@ fn set_cookies(
 
 impl Bff {
     /// `GET /auth/login`, `GET <redirect_uri path>`, `POST /auth/logout` and
-    /// `GET /auth/session`. Merge it into the app's router.
+    /// `GET /auth/session`, and, with [`Config::backchannel_logout`] on,
+    /// `POST /auth/backchannel-logout`. Merge it into the app's router.
+    ///
+    /// [`Config::backchannel_logout`]: crate::Config::backchannel_logout
     pub fn router<S: Clone + Send + Sync + 'static>(&self) -> Router<S> {
-        Router::new()
+        let mut router = Router::new()
             .route(LOGIN_PATH, get(login))
             .route(self.inner.config.callback_path(), get(callback))
             .route(LOGOUT_PATH, post(logout))
-            .route(SESSION_PATH, get(session))
-            .with_state(self.clone())
+            .route(SESSION_PATH, get(session));
+        if self.inner.backchannel_logout.is_some() {
+            router = router.route(BACKCHANNEL_LOGOUT_PATH, post(backchannel_logout));
+        }
+        router.with_state(self.clone())
     }
 }
 
@@ -323,6 +329,67 @@ async fn logout(State(bff): State<Bff>, headers: HeaderMap) -> Response {
     }
 }
 
+/// A logout token is a few KB. The endpoint takes requests from anyone, so a
+/// body is read only up to this.
+const BACKCHANNEL_BODY_LIMIT: usize = 64 * 1024;
+
+/// Back-Channel Logout §2.5: the `logout_token` of a form POST. The body must
+/// be `application/x-www-form-urlencoded` with exactly one such parameter; any
+/// other parameter is ignored.
+pub(crate) fn logout_token_param(content_type: Option<&[u8]>, body: &[u8]) -> Option<String> {
+    let media_type = content_type?.split(|&b| b == b';').next()?.trim_ascii();
+    if !media_type.eq_ignore_ascii_case(b"application/x-www-form-urlencoded") {
+        return None;
+    }
+    let mut tokens = url::form_urlencoded::parse(body).filter(|(name, _)| name == "logout_token");
+    match (tokens.next(), tokens.next()) {
+        (Some((_, token)), None) => Some(token.into_owned()),
+        _ => None,
+    }
+}
+
+/// `POST /auth/backchannel-logout`. Not for browsers: no cookie is read or
+/// set, so there is nothing for a cross-site request to ride on. The signed
+/// token is the authority (§4). 200 when the sessions it names are ended,
+/// which includes there being none; 400 for a token that is not valid, with
+/// no reason in the body.
+async fn backchannel_logout(State(bff): State<Bff>, request: axum::extract::Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let content_type = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .map(HeaderValue::as_bytes);
+    let token = match axum::body::to_bytes(body, BACKCHANNEL_BODY_LIMIT).await {
+        Ok(body) => logout_token_param(content_type, &body),
+        Err(_) => None,
+    };
+    let Some(token) = token else {
+        warn!("back-channel logout refused: no single logout_token in a form body");
+        return invalid_request();
+    };
+    match bff.end_sessions(&token).await {
+        Ok(()) => no_store(StatusCode::OK.into_response()),
+        Err(BackchannelError::Rejected(reason)) => {
+            warn!(%reason, "back-channel logout refused");
+            invalid_request()
+        }
+        Err(BackchannelError::Failed(e)) => {
+            error!(error = %e, "back-channel logout failed");
+            no_store(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+    }
+}
+
+fn invalid_request() -> Response {
+    no_store(
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid_request" })),
+        )
+            .into_response(),
+    )
+}
+
 async fn session(auth: AuthSession) -> Response {
     no_store(
         Json(serde_json::json!({ "sub": auth.sub(), "claims": auth.claims() })).into_response(),
@@ -331,7 +398,7 @@ async fn session(auth: AuthSession) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{cookie_pair, login_params};
+    use super::{cookie_pair, login_params, logout_token_param};
     use crate::reauth::{MaxAge, Prompt};
 
     fn params(pairs: &[(&str, &str)]) -> (String, Option<Prompt>, Option<u32>) {
@@ -387,6 +454,58 @@ mod tests {
             params(&[("Prompt", "login"), ("max-age", "5"), ("x", "y")]),
             ("/".into(), None, None)
         );
+    }
+
+    #[test]
+    fn a_logout_token_comes_from_exactly_one_form_parameter() {
+        let form = Some(b"application/x-www-form-urlencoded".as_slice());
+        let token = |ct: Option<&[u8]>, body: &str| logout_token_param(ct, body.as_bytes());
+        assert_eq!(token(form, "logout_token=a.b.c").as_deref(), Some("a.b.c"));
+        // Other parameters are ignored, and the value is form-decoded.
+        assert_eq!(
+            token(form, "x=1&logout_token=a%2Bb.c&y=2").as_deref(),
+            Some("a+b.c")
+        );
+        // None, or several, is no token.
+        assert_eq!(token(form, ""), None);
+        assert_eq!(token(form, "x=1"), None);
+        assert_eq!(token(form, "logout_token=a&logout_token=a"), None);
+        assert_eq!(token(form, "logout_token=a&logout_token=b"), None);
+        // The name is exact.
+        assert_eq!(token(form, "Logout_Token=a"), None);
+        assert_eq!(token(form, "logout_token_=a"), None);
+    }
+
+    #[test]
+    fn a_logout_token_needs_a_form_content_type() {
+        let body = b"logout_token=a.b.c";
+        for ok in [
+            "application/x-www-form-urlencoded",
+            "Application/X-WWW-Form-Urlencoded",
+            "application/x-www-form-urlencoded; charset=UTF-8",
+            "application/x-www-form-urlencoded;charset=utf-8",
+            " application/x-www-form-urlencoded ",
+        ] {
+            assert!(
+                logout_token_param(Some(ok.as_bytes()), body).is_some(),
+                "{ok}"
+            );
+        }
+        for bad in [
+            "application/json",
+            "multipart/form-data; boundary=x",
+            "text/plain",
+            "application/x-www-form-urlencoded2",
+            "x-application/x-www-form-urlencoded",
+            "",
+        ] {
+            assert_eq!(
+                logout_token_param(Some(bad.as_bytes()), body),
+                None,
+                "{bad}"
+            );
+        }
+        assert_eq!(logout_token_param(None, body), None);
     }
 
     fn pair(raw: &str) -> Option<(String, String)> {

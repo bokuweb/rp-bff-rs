@@ -4,6 +4,7 @@
 //! |---|---|---|---|
 //! | `login` | `<key>` | JSON text of `PendingLogin` | `expires_at` in epoch milliseconds |
 //! | `session` | `<id>` | JSON text of `Session` | `expires_at` in epoch milliseconds |
+//! | `logout` | `<key>` | JSON text of `LogoutMarker` | `expires_at` in epoch milliseconds |
 //!
 //! `data` is `text`, not `jsonb`: `jsonb` rejects `\u0000`, which JSON allows
 //! in a claim.
@@ -17,10 +18,13 @@ use serde::{Serialize, de::DeserializeOwned};
 use sqlx::PgPool;
 
 use super::{SessionStore, StoreError};
-use crate::session::{LoginKey, PendingLogin, Session, SessionId, UnixMillis};
+use crate::session::{
+    LoginKey, LogoutKey, LogoutMarker, PendingLogin, Session, SessionId, UnixMillis,
+};
 
 const LOGIN: &str = "login";
 const SESSION: &str = "session";
+const LOGOUT: &str = "logout";
 
 /// The index is called `<table>_expires_at_idx`, 15 bytes more, and Postgres
 /// cuts identifiers at 63 bytes. A longer table name would get its index name
@@ -149,6 +153,10 @@ fn decode<T: DeserializeOwned>(row: Option<(String,)>) -> Result<Option<T>, Stor
 
 #[async_trait]
 impl SessionStore for PostgresStore {
+    fn keeps_logout_markers(&self) -> bool {
+        true
+    }
+
     async fn put_login(&self, key: &LoginKey, login: PendingLogin) -> Result<(), StoreError> {
         self.put(LOGIN, key.as_str(), &login, login.expires_at)
             .await
@@ -195,5 +203,39 @@ impl SessionStore for PostgresStore {
         .await
         .map_err(store_error)?;
         Ok(())
+    }
+
+    async fn put_logout(&self, key: &LogoutKey, marker: LogoutMarker) -> Result<(), StoreError> {
+        self.put(LOGOUT, key.as_str(), &marker, marker.expires_at)
+            .await
+    }
+
+    /// One `SELECT … key = ANY($1)`. A single statement reads the committed
+    /// state as of its start, so a marker written through any instance is seen.
+    async fn get_logouts(
+        &self,
+        keys: &[LogoutKey],
+    ) -> Result<Vec<Option<LogoutMarker>>, StoreError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted: Vec<&str> = keys.iter().map(LogoutKey::as_str).collect();
+        let rows: Vec<(String, String)> = sqlx::query_as(&format!(
+            "SELECT key, data FROM {} WHERE kind = '{LOGOUT}' AND key = ANY($1)",
+            self.quoted()
+        ))
+        .bind(&wanted)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(store_error)?;
+        let mut found = std::collections::HashMap::new();
+        for (key, data) in rows {
+            let marker: LogoutMarker = serde_json::from_str(&data).map_err(store_error)?;
+            found.insert(key, marker);
+        }
+        Ok(keys
+            .iter()
+            .map(|k| found.get(k.as_str()).copied())
+            .collect())
     }
 }

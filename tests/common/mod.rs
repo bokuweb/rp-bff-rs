@@ -247,6 +247,34 @@ impl FakeOp {
         self.state.attacker_jwks_hits.load(Ordering::SeqCst)
     }
 
+    /// A Back-Channel Logout token the way the OP would send it.
+    pub fn logout_token(&self, spec: &LogoutSpec) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut claims = json!({
+            "iss": self.issuer,
+            "aud": CLIENT_ID,
+            "iat": now,
+            "exp": now + 120,
+            "jti": format!("jti-{}", self.state.next_code.fetch_add(1, Ordering::SeqCst)),
+            "sub": SUB,
+            "events": { BACKCHANNEL_LOGOUT_EVENT: {} },
+        });
+        merge(&mut claims, &spec.claims);
+        let mut payload = serde_json::to_vec(&claims).unwrap();
+        if let Some((from, to)) = &spec.payload_bytes {
+            let at = payload
+                .windows(from.len())
+                .position(|w| w == from.as_slice())
+                .expect("payload_bytes: the bytes to replace are not in the claims");
+            payload.splice(at..at + from.len(), to.iter().copied());
+        }
+        let key = &self.state.keys[spec.signing_key];
+        sign_compact(key, spec.signer, "logout+jwt", &spec.header, &payload)
+    }
+
     /// The JWK of key `i` (0 is the one the JWKS serves by default).
     pub fn jwk(&self, i: usize) -> serde_json::Value {
         self.state.keys[i].jwk()
@@ -281,6 +309,8 @@ async fn discovery(State(op): State<Arc<OpState>>) -> Json<serde_json::Value> {
         "id_token_signing_alg_values_supported": ["RS256"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
         "authorization_response_iss_parameter_supported": op.advertise_iss,
+        "backchannel_logout_supported": true,
+        "backchannel_logout_session_supported": true,
     });
     merge(&mut doc, &patch);
     Json(doc)
@@ -449,13 +479,6 @@ async fn token(
 /// A compact JWS built by hand, so the header and the payload bytes can be
 /// anything a forger would send.
 fn sign_id_token(key: &TestKey, behavior: &Behavior, claims: &serde_json::Value) -> String {
-    let alg = match behavior.signer {
-        Signer::Rsa => "RS256",
-        Signer::ClientSecret => "HS256",
-        Signer::Unsigned => "none",
-    };
-    let mut header = json!({"alg": alg, "typ": "JWT", "kid": key.kid});
-    merge(&mut header, &behavior.header_patch);
     let mut payload = serde_json::to_vec(claims).unwrap();
     if let Some((from, to)) = &behavior.payload_bytes {
         let at = payload
@@ -464,12 +487,35 @@ fn sign_id_token(key: &TestKey, behavior: &Behavior, claims: &serde_json::Value)
             .expect("payload_bytes: the bytes to replace are not in the claims");
         payload.splice(at..at + from.len(), to.iter().copied());
     }
+    sign_compact(
+        key,
+        behavior.signer,
+        "JWT",
+        &behavior.header_patch,
+        &payload,
+    )
+}
+
+fn sign_compact(
+    key: &TestKey,
+    signer: Signer,
+    typ: &str,
+    header_patch: &serde_json::Value,
+    payload: &[u8],
+) -> String {
+    let alg = match signer {
+        Signer::Rsa => "RS256",
+        Signer::ClientSecret => "HS256",
+        Signer::Unsigned => "none",
+    };
+    let mut header = json!({"alg": alg, "typ": typ, "kid": key.kid});
+    merge(&mut header, header_patch);
     let signing_input = format!(
         "{}.{}",
         URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap()),
-        URL_SAFE_NO_PAD.encode(&payload)
+        URL_SAFE_NO_PAD.encode(payload)
     );
-    let signature = match behavior.signer {
+    let signature = match signer {
         Signer::Rsa => {
             jsonwebtoken::crypto::sign(signing_input.as_bytes(), &key.encoding, Algorithm::RS256)
                 .unwrap()
@@ -484,6 +530,52 @@ fn sign_id_token(key: &TestKey, behavior: &Behavior, claims: &serde_json::Value)
     };
     format!("{signing_input}.{signature}")
 }
+
+/// What the fake OP puts in a Back-Channel Logout token, over a valid one for
+/// `SUB` (no `sid`) that expires in two minutes.
+#[derive(Clone)]
+pub struct LogoutSpec {
+    /// Merged into the claims; a `null` removes the claim.
+    pub claims: serde_json::Value,
+    /// Merged into the JOSE header (it starts as `RS256`, `logout+jwt`, `kid`);
+    /// a `null` removes the field.
+    pub header: serde_json::Value,
+    pub signer: Signer,
+    /// Index into the key list that signs it.
+    pub signing_key: usize,
+    /// Replaces these bytes of the serialized claims before signing.
+    pub payload_bytes: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Default for LogoutSpec {
+    fn default() -> Self {
+        Self {
+            claims: json!({}),
+            header: json!({}),
+            signer: Signer::Rsa,
+            signing_key: 0,
+            payload_bytes: None,
+        }
+    }
+}
+
+impl LogoutSpec {
+    pub fn claims(claims: serde_json::Value) -> Self {
+        Self {
+            claims,
+            ..Self::default()
+        }
+    }
+
+    pub fn header(header: serde_json::Value) -> Self {
+        Self {
+            header,
+            ..Self::default()
+        }
+    }
+}
+
+pub const BACKCHANNEL_LOGOUT_EVENT: &str = "http://schemas.openid.net/event/backchannel-logout";
 
 pub struct Resp {
     pub status: StatusCode,
@@ -690,6 +782,33 @@ impl Browser {
     }
 }
 
+/// A POST with this body and `Content-Type`, and nothing else.
+pub async fn post_body(url: &str, content_type: Option<&str>, body: &str) -> Resp {
+    send_body(reqwest::Method::POST, url, content_type, body).await
+}
+
+pub async fn send_body(
+    method: reqwest::Method,
+    url: &str,
+    content_type: Option<&str>,
+    body: &str,
+) -> Resp {
+    let client = client_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let mut req = client.request(method, url).body(body.to_owned());
+    if let Some(content_type) = content_type {
+        req = req.header(header::CONTENT_TYPE, content_type);
+    }
+    let res = req.send().await.unwrap();
+    Resp {
+        status: res.status(),
+        headers: res.headers().clone(),
+        body: res.text().await.unwrap(),
+    }
+}
+
 /// A request whose `Cookie` header is exactly these bytes, which may hold
 /// any byte a browser sends (obs-text, or bytes that are not UTF-8).
 pub async fn raw_request(
@@ -760,6 +879,8 @@ pub struct Opts {
     pub session_ttl: Option<Duration>,
     /// Store mode only; a fresh `MemoryStore` when `None`.
     pub store: Option<Arc<dyn SessionStore>>,
+    /// Back-Channel Logout: the route, and the marker check on every session.
+    pub backchannel_logout: bool,
 }
 
 impl Default for Opts {
@@ -773,6 +894,7 @@ impl Default for Opts {
             login_ttl: None,
             session_ttl: Some(Duration::from_secs(3600)),
             store: None,
+            backchannel_logout: false,
         }
     }
 }
@@ -781,6 +903,14 @@ impl Opts {
     pub fn mode(mode: Mode) -> Self {
         Self {
             mode,
+            ..Self::default()
+        }
+    }
+
+    /// Store mode with Back-Channel Logout on.
+    pub fn backchannel() -> Self {
+        Self {
+            backchannel_logout: true,
             ..Self::default()
         }
     }
@@ -818,6 +948,7 @@ impl Rp {
         if let Some(ttl) = opts.session_ttl {
             config = config.session_ttl(ttl);
         }
+        config = config.backchannel_logout(opts.backchannel_logout);
         let storage = match opts.mode {
             Mode::Store => {
                 Storage::Store(opts.store.unwrap_or_else(|| Arc::new(MemoryStore::new())))
@@ -850,6 +981,35 @@ impl Rp {
 
     pub fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base)
+    }
+
+    /// The OP's `POST` of a logout token: a form body, no cookies.
+    pub async fn backchannel_logout(&self, token: &str) -> Resp {
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("logout_token", token)
+            .finish();
+        post_body(
+            &self.url("/auth/backchannel-logout"),
+            Some("application/x-www-form-urlencoded"),
+            &body,
+        )
+        .await
+    }
+
+    /// The OP's logout token for `spec`, sent.
+    pub async fn logout_with(&self, spec: &LogoutSpec) -> Resp {
+        self.backchannel_logout(&self.op.logout_token(spec)).await
+    }
+
+    /// Logs in with the OP's ID token saying `sid` and `sub`. The next login
+    /// is the same unless the OP is told otherwise.
+    pub async fn login_as(&self, b: &mut Browser, sub: &str, sid: Option<&str>) {
+        self.op.set(|op| {
+            op.sub = sub.to_owned();
+            op.claims_patch = json!({ "sid": sid });
+        });
+        let done = self.login(b, None).await;
+        assert_eq!(done.status, StatusCode::SEE_OTHER, "login: {}", done.body);
     }
 
     pub fn login_url(&self, return_to: Option<&str>) -> String {

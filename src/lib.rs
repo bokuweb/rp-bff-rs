@@ -44,7 +44,8 @@ pub use cookie::{CookieKeys, KeyError};
 pub use provider::ProviderError;
 pub use reauth::{MaxAge, Prompt, Reauth};
 pub use session::{
-    Deployment, LoginKey, LoginState, PendingLogin, ReturnTo, Session, SessionId, UnixMillis,
+    Deployment, LoginKey, LoginState, LogoutKey, LogoutKind, LogoutMarker, PendingLogin, ReturnTo,
+    Session, SessionId, UnixMillis,
 };
 #[cfg(feature = "dynamodb")]
 pub use store::DynamoStore;
@@ -101,6 +102,11 @@ struct Inner {
     /// The app's origin, from `redirect_uri`, as a browser serializes it in
     /// `Origin`.
     origin: String,
+    /// Back-Channel Logout, when it is on: the store that holds the markers a
+    /// logout token writes and a session read checks. Always the store of
+    /// `storage`; `discover` refuses it with `Storage::Cookie`, and with a
+    /// store that keeps no markers.
+    backchannel_logout: Option<Arc<dyn SessionStore>>,
 }
 
 /// Why reading or writing a session failed. Never the browser's fault.
@@ -110,6 +116,14 @@ pub(crate) enum Failure {
     Store(#[from] StoreError),
     #[error(transparent)]
     Seal(#[from] SealError),
+}
+
+/// Why a Back-Channel Logout request ended in no marker.
+pub(crate) enum BackchannelError {
+    /// The OP gets a 400. The reason is for the log and holds nothing the
+    /// sender chose.
+    Rejected(String),
+    Failed(Failure),
 }
 
 pub(crate) enum CallbackError {
@@ -151,7 +165,23 @@ impl Bff {
         config: Config,
         storage: impl Into<Storage>,
     ) -> Result<Self, ProviderError> {
+        let storage = storage.into();
+        let backchannel_logout = match (&storage, config.backchannel_logout) {
+            (Storage::Store(store), true) if store.keeps_logout_markers() => Some(store.clone()),
+            (Storage::Store(_), true) => {
+                return Err(ConfigError::BackchannelLogoutNeedsMarkers.into());
+            }
+            (Storage::Cookie(_), true) => {
+                return Err(ConfigError::BackchannelLogoutNeedsStore.into());
+            }
+            (_, false) => None,
+        };
         let provider = Provider::discover(&config).await?;
+        if backchannel_logout.is_some() && !provider.backchannel_logout_supported() {
+            warn!(
+                "back-channel logout is on, but the OP's discovery document does not advertise backchannel_logout_supported"
+            );
+        }
         let deployment = Deployment {
             issuer: config.issuer.clone(),
             client_id: config.client_id.clone(),
@@ -161,9 +191,10 @@ impl Bff {
             inner: Arc::new(Inner {
                 config,
                 provider,
-                storage: storage.into(),
+                storage,
                 deployment,
                 origin,
+                backchannel_logout,
             }),
         })
     }
@@ -320,6 +351,10 @@ impl Bff {
             access_token_expires_at: tokens.access_token_expires_at,
             expires_at: UnixMillis::now().after(config.session_ttl),
             auth_time,
+            op_sid: provider::id_token_sid(&tokens.id_token),
+            // The OP can issue the code only after the login started, so a
+            // logout it reports after this instant came after the ID token.
+            created_at: login.started_at,
         };
         let mut cookies = match storage {
             Storage::Store(store) => {
@@ -379,18 +414,7 @@ impl Bff {
                 else {
                     return Ok(None);
                 };
-                let stored = store
-                    .get_session(&id)
-                    .await?
-                    .filter(|s| s.deployment == self.inner.deployment);
-                let live = flow::live_session(stored.clone(), UnixMillis::now());
-                if stored.is_some()
-                    && live.is_none()
-                    && let Err(e) = store.delete_session(&id).await
-                {
-                    warn!(error = %e, "could not delete an expired session");
-                }
-                Ok(live)
+                Ok(self.live_stored_session(store.as_ref(), &id).await?)
             }
             Storage::Cookie(keys) => {
                 let aad = cookie::aad(
@@ -400,9 +424,107 @@ impl Bff {
                 );
                 let opened = cookie::join_session(presented)
                     .and_then(|sealed| cookie::open(keys, &aad, &sealed));
-                Ok(flow::live_session(opened, UnixMillis::now()))
+                Ok(flow::live_session(
+                    opened,
+                    UnixMillis::now(),
+                    self.inner.config.session_ttl,
+                ))
             }
         }
+    }
+
+    /// This deployment's session under `id`, if it has not expired and the OP
+    /// has not ended it. One that has is deleted, and is `None`.
+    async fn live_stored_session(
+        &self,
+        store: &dyn SessionStore,
+        id: &SessionId,
+    ) -> Result<Option<Session>, StoreError> {
+        let stored = store
+            .get_session(id)
+            .await?
+            .filter(|s| s.deployment == self.inner.deployment);
+        let now = UnixMillis::now();
+        let mut live = flow::live_session(stored.clone(), now, self.inner.config.session_ttl);
+        // A session the OP has ended is a missing one, whatever its own
+        // expiry says. A store that cannot answer fails the request, never
+        // reads as "not ended".
+        if let (Some(session), Some(markers)) = (&live, &self.inner.backchannel_logout)
+            && self.ended_by_op(markers.as_ref(), session, now).await?
+        {
+            live = None;
+        }
+        if stored.is_some()
+            && live.is_none()
+            && let Err(e) = store.delete_session(id).await
+        {
+            warn!(error = %e, "could not delete an expired or ended session");
+        }
+        Ok(live)
+    }
+
+    /// Whether a logout token has ended `session` (Back-Channel Logout §2.7).
+    async fn ended_by_op(
+        &self,
+        markers: &dyn SessionStore,
+        session: &Session,
+        now: UnixMillis,
+    ) -> Result<bool, StoreError> {
+        let found = markers.get_logouts(&flow::marker_keys(session)).await?;
+        let markers = flow::SessionMarkers::from_found(session, &found).ok_or_else(|| {
+            StoreError("get_logouts answered with another number of entries than keys".into())
+        })?;
+        Ok(flow::session_ended(session, &markers, now))
+    }
+
+    /// Back-Channel Logout 1.0 §2.6 and §2.7: checks a logout token and
+    /// records that the OP ended the sessions it names. The sessions are not
+    /// found and deleted; a marker is written, and every session read after it
+    /// checks the markers (see `session`). So it works the same on any
+    /// instance and whatever the number of sessions, and a repeat of a token
+    /// only writes the marker again: it can log the user out once more, which
+    /// is what the token said.
+    pub(crate) async fn end_sessions(&self, logout_token: &str) -> Result<(), BackchannelError> {
+        let Inner {
+            config,
+            provider,
+            deployment,
+            backchannel_logout,
+            ..
+        } = &*self.inner;
+        let Some(store) = backchannel_logout else {
+            return Err(BackchannelError::Rejected(
+                "back-channel logout is off".to_owned(),
+            ));
+        };
+        let reject = |e: &dyn std::fmt::Display| BackchannelError::Rejected(e.to_string());
+        let verified = provider
+            .verify_logout_token(logout_token)
+            .await
+            .map_err(|e| reject(&e))?;
+        let now = UnixMillis::now();
+        let target = flow::check_logout_token(
+            verified.typ.as_deref(),
+            &verified.claims,
+            provider.issuer(),
+            &config.client_id,
+            now,
+        )
+        .map_err(|e| reject(&e))?;
+        // The marker matters until every session made before it has expired.
+        let marker = LogoutMarker {
+            logged_out_at: now,
+            expires_at: now.after(config.session_ttl),
+        };
+        // A token with a sid and a sub writes two markers. If either fails, the
+        // OP gets a 500; a token it sends again rewrites both.
+        for key in target.keys(deployment) {
+            store
+                .put_logout(&key, marker)
+                .await
+                .map_err(|e| BackchannelError::Failed(e.into()))?;
+        }
+        Ok(())
     }
 
     /// The cookie changes that end the session in the browser.
@@ -426,7 +548,6 @@ impl Bff {
             config,
             provider,
             storage,
-            deployment,
             ..
         } = &*self.inner;
         let id_token_hint = match storage {
@@ -435,13 +556,15 @@ impl Bff {
                     .get(cookie::SESSION_COOKIE)
                     .and_then(SessionId::parse);
                 match id {
-                    Some(id) => match store.get_session(&id).await? {
-                        Some(s) if s.deployment == *deployment => {
+                    // Absent, another deployment's, expired or ended by the
+                    // OP: nothing to end here, and no hint for a session the
+                    // OP no longer holds.
+                    Some(id) => match self.live_stored_session(store.as_ref(), &id).await? {
+                        Some(s) => {
                             store.delete_session(&id).await?;
                             Some(s.id_token)
                         }
-                        // Absent, or another deployment's: nothing to end here.
-                        _ => None,
+                        None => None,
                     },
                     None => None,
                 }

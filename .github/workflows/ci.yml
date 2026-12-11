@@ -78,7 +78,7 @@ jobs:
       # A crash input lands in fuzz/artifacts/<target>/.
       - name: Fuzz smoke test
         run: |
-          for t in cookie_header return_to login_ticket open_sealed session_chunks login_query; do
+          for t in cookie_header return_to login_ticket open_sealed session_chunks login_query logout_token; do
             # The cargo-fuzz binary is built for musl, so name the gnu target:
             # ASan does not work with musl's static libc.
             cargo fuzz run --target x86_64-unknown-linux-gnu "$t" -- -max_total_time=60

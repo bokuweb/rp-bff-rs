@@ -5,6 +5,9 @@ use url::{Host, Url};
 pub const LOGIN_PATH: &str = "/auth/login";
 pub const LOGOUT_PATH: &str = "/auth/logout";
 pub const SESSION_PATH: &str = "/auth/session";
+/// The Back-Channel Logout endpoint (`backchannel_logout_uri` at the OP),
+/// mounted only when [`Config::backchannel_logout`] is on.
+pub const BACKCHANNEL_LOGOUT_PATH: &str = "/auth/backchannel-logout";
 
 /// How the client authenticates at the token endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,7 +18,10 @@ pub enum ClientAuth {
     Post,
 }
 
+/// Why a configuration was refused. More reasons may be added in a minor
+/// version.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ConfigError {
     #[error("{field} is not a valid URL: {source}")]
     InvalidUrl {
@@ -30,6 +36,14 @@ pub enum ConfigError {
     RedirectUriCollides(String),
     #[error("{0} must not be empty")]
     Empty(&'static str),
+    #[error(
+        "back-channel logout needs a session store: a session sealed in a cookie cannot be ended from the server"
+    )]
+    BackchannelLogoutNeedsStore,
+    #[error(
+        "back-channel logout needs a session store that keeps logout markers (SessionStore::keeps_logout_markers)"
+    )]
+    BackchannelLogoutNeedsMarkers,
 }
 
 /// Settings of the relying party, checked once at construction.
@@ -45,6 +59,7 @@ pub struct Config {
     pub(crate) post_logout_redirect_uri: Option<Url>,
     pub(crate) login_ttl: Duration,
     pub(crate) session_ttl: Duration,
+    pub(crate) backchannel_logout: bool,
 }
 
 impl std::fmt::Debug for Config {
@@ -59,6 +74,7 @@ impl std::fmt::Debug for Config {
             .field("post_logout_redirect_uri", &self.post_logout_redirect_uri)
             .field("login_ttl", &self.login_ttl)
             .field("session_ttl", &self.session_ttl)
+            .field("backchannel_logout", &self.backchannel_logout)
             .finish()
     }
 }
@@ -81,7 +97,14 @@ impl Config {
         if redirect_uri.query().is_some() || redirect_uri.fragment().is_some() {
             return Err(ConfigError::RedirectUriHasQueryOrFragment);
         }
-        if [LOGIN_PATH, LOGOUT_PATH, SESSION_PATH].contains(&redirect_uri.path()) {
+        if [
+            LOGIN_PATH,
+            LOGOUT_PATH,
+            SESSION_PATH,
+            BACKCHANNEL_LOGOUT_PATH,
+        ]
+        .contains(&redirect_uri.path())
+        {
             return Err(ConfigError::RedirectUriCollides(
                 redirect_uri.path().to_owned(),
             ));
@@ -96,6 +119,7 @@ impl Config {
             post_logout_redirect_uri: None,
             login_ttl: Duration::from_secs(10 * 60),
             session_ttl: Duration::from_secs(8 * 60 * 60),
+            backchannel_logout: false,
         })
     }
 
@@ -131,6 +155,19 @@ impl Config {
 
     pub fn session_ttl(mut self, ttl: Duration) -> Self {
         self.session_ttl = ttl;
+        self
+    }
+
+    /// OpenID Connect Back-Channel Logout 1.0, RP side. Off by default. On, the
+    /// router also serves `POST /auth/backchannel-logout`: register
+    /// `<origin>/auth/backchannel-logout` at the OP as the client's
+    /// `backchannel_logout_uri`, and a logout at the OP ends this RP's
+    /// sessions too. It needs a session store: [`Bff::discover`] refuses
+    /// `Storage::Cookie`, whose sessions the server cannot end.
+    ///
+    /// [`Bff::discover`]: crate::Bff::discover
+    pub fn backchannel_logout(mut self, on: bool) -> Self {
+        self.backchannel_logout = on;
         self
     }
 

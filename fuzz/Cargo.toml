@@ -59,3 +59,10 @@ path = "fuzz_targets/login_query.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "logout_token"
+path = "fuzz_targets/logout_token.rs"
+test = false
+doc = false
+bench = false

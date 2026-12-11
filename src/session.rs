@@ -118,6 +118,71 @@ impl LoginKey {
     }
 }
 
+/// Which sessions a [`LogoutMarker`] ends: the one with an OP session id
+/// (`sid`), every session of one user (`sub`), or the sessions of one user
+/// that have no OP session id (`SubWithoutSid`, written for a token with both
+/// a `sid` and a `sub`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LogoutKind {
+    Sid,
+    Sub,
+    SubWithoutSid,
+}
+
+impl LogoutKind {
+    fn tag(self) -> &'static [u8] {
+        match self {
+            Self::Sid => b"sid",
+            Self::Sub => b"sub",
+            Self::SubWithoutSid => b"sub without sid",
+        }
+    }
+}
+
+/// Key of a [`LogoutMarker`] in a store. The SHA-256 of the deployment, the
+/// kind and the value, each part length-prefixed, so a `sub` or `sid` the OP
+/// chose cannot collide with another deployment's, with the other kind's, or
+/// with a session or login key, and the store never holds the value itself.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct LogoutKey(String);
+
+impl LogoutKey {
+    pub fn of(deployment: &Deployment, kind: LogoutKind, value: &str) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(b"rp-bff logout marker v1");
+        for part in [
+            deployment.issuer.as_bytes(),
+            deployment.client_id.as_bytes(),
+            kind.tag(),
+            value.as_bytes(),
+        ] {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part);
+        }
+        Self(URL_SAFE_NO_PAD.encode(hash.finalize()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for LogoutKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LogoutKey(..)")
+    }
+}
+
+/// The OP said, at `logged_out_at`, that the sessions a [`LogoutKey`] names
+/// have ended. It matters until every session made before then has expired,
+/// so `expires_at` is `logged_out_at` plus the session lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogoutMarker {
+    pub logged_out_at: UnixMillis,
+    pub expires_at: UnixMillis,
+}
+
 /// Where to send the browser after login. Always a path on this site.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "String", into = "String")]
@@ -198,8 +263,10 @@ pub struct PendingLogin {
     /// deploy) asked for nothing.
     #[serde(default)]
     pub reauth: Reauth,
-    /// When the login began. `prompt=login` needs an `auth_time` after it.
-    /// Absent (the epoch) only in a login that asked for nothing.
+    /// When the login began, before the OP could issue a code for it.
+    /// `prompt=login` needs an `auth_time` after it, and the session the login
+    /// makes takes it as its `created_at`. Absent (the epoch) in a login stored
+    /// by a version that did not keep it, which then asked for nothing.
     #[serde(default)]
     pub started_at: UnixMillis,
 }
@@ -230,6 +297,20 @@ pub struct Session {
     /// that did not keep it.
     #[serde(default)]
     pub auth_time: Option<UnixMillis>,
+    /// The OP's id for the session this login belongs to (the ID token's
+    /// `sid`), if it sent one. A Back-Channel Logout token that names it ends
+    /// this session. Absent in a session stored by a version that did not keep
+    /// it, and in one the OP gave no `sid`.
+    #[serde(default)]
+    pub op_sid: Option<String>,
+    /// When the login that made this session started (its
+    /// [`PendingLogin::started_at`]), on the RP's clock. A logout marker for
+    /// the user's `sub` ends the sessions whose login started no later than
+    /// it, so a login the OP ended while its code was in flight is ended too.
+    /// Absent (the epoch, older than any marker) in a session stored by a
+    /// version that did not keep it.
+    #[serde(default)]
+    pub created_at: UnixMillis,
 }
 
 impl fmt::Debug for Session {
@@ -333,6 +414,49 @@ mod tests {
             "access_token_expires_at":null,"expires_at":5}"#;
         let session: Session = serde_json::from_str(old).unwrap();
         assert_eq!(session.auth_time, None);
+    }
+
+    #[test]
+    fn a_session_stored_before_logout_markers_reads_as_older_than_any_marker() {
+        let old = r#"{"deployment":{"issuer":"https://op.example","client_id":"c"},
+            "sub":"u","claims":{},"id_token":"t","access_token":"a",
+            "access_token_expires_at":null,"expires_at":5,"auth_time":null}"#;
+        let session: Session = serde_json::from_str(old).unwrap();
+        assert_eq!(session.op_sid, None);
+        assert_eq!(session.created_at, UnixMillis(0));
+    }
+
+    #[test]
+    fn a_logout_key_depends_on_every_part_and_on_where_the_parts_end() {
+        let dep = |issuer: &str, client_id: &str| Deployment {
+            issuer: issuer.into(),
+            client_id: client_id.into(),
+        };
+        let base = LogoutKey::of(&dep("https://op.example", "c"), LogoutKind::Sub, "u");
+        assert_eq!(
+            base,
+            LogoutKey::of(&dep("https://op.example", "c"), LogoutKind::Sub, "u")
+        );
+        for other in [
+            LogoutKey::of(&dep("https://op.example", "c"), LogoutKind::Sid, "u"),
+            LogoutKey::of(
+                &dep("https://op.example", "c"),
+                LogoutKind::SubWithoutSid,
+                "u",
+            ),
+            LogoutKey::of(&dep("https://op.example", "c"), LogoutKind::Sub, "v"),
+            LogoutKey::of(&dep("https://op.example", "d"), LogoutKind::Sub, "u"),
+            LogoutKey::of(&dep("https://op2.example", "c"), LogoutKind::Sub, "u"),
+            // Moving a byte across a boundary is not the same key.
+            LogoutKey::of(&dep("https://op.examplec", ""), LogoutKind::Sub, "u"),
+            LogoutKey::of(&dep("https://op.example", "cs"), LogoutKind::Sub, "ub"),
+            LogoutKey::of(&dep("https://op.example", "c"), LogoutKind::Sub, ""),
+        ] {
+            assert_ne!(base, other);
+        }
+        // Token-shaped, so a store can hold it under a key a session also
+        // could have, and still keep the two apart.
+        assert!(SessionId::parse(base.as_str()).is_some());
     }
 
     #[test]

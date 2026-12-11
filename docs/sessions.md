@@ -8,6 +8,7 @@ rp-bff offers two places to keep the session. If you keep it in a server-side st
 | database | needed (`MemoryStore` is enough for one process) | not needed |
 | several instances | needs a shared store | works as is |
 | logout and revocation | deleting from the store stops the session at once | only deletes the browser's cookie. A stolen cookie works until it expires. |
+| ended by the OP (Back-Channel Logout 1.0) | yes, with `Config::backchannel_logout(true)`: a logout token writes a marker in the store that every session read checks | no: `Bff::discover` refuses it. The server holds nothing to end, and a cookie it cannot take back keeps working. |
 | if the key leaks | there is no key. Impersonation needs access to the store. | anyone with the key can create a session for any user |
 | where tokens live | the server only | the browser (encrypted, `HttpOnly`) |
 | cookie size | small | large (several KB). Above 4 KB it is split across cookies. |
@@ -36,6 +37,10 @@ A session can use at most 4 session cookies (about 15 KB). A larger session fail
 
 RPs with different issuers or client_ids can share one store. Sessions and logins record the issuer and client_id of the RP that created them, and an RP treats the other RPs' entries as missing.
 
+With Back-Channel Logout on (`Config::backchannel_logout(true)`) the store also keeps logout markers: `put_logout` writes one, and `get_logouts` reads the markers for the keys of one session in one call. A session read then costs one more store call, so the store must be quick. Its answer must be current: a marker written through one instance has to be seen by the next read on another, or an ended session lives on. DynamoDB reads with `ConsistentRead`, and Postgres reads the committed state in a single `SELECT`. A marker is kept for `session_ttl`, as long as a session made before it can live; DynamoDB's TTL removes it, and Postgres' `delete_expired()` does. That holds only when every instance sharing the store uses the same `session_ttl`: a session lives at most `session_ttl` after its login started, as the instance reading it counts it, so lowering `session_ttl` also shortens the sessions that exist, and while a change rolls out an instance still on the longer value can honour a session a newer instance's marker no longer covers.
+
+Register the `backchannel_logout_uri` at the OP only after every instance runs a version with Back-Channel Logout. An older instance answers the OP's POST with 404, and the OP does not have to send that token again.
+
 Every store runs `take_login` as one atomic read-and-delete (DynamoDB uses `DeleteItem` with `ReturnValues=ALL_OLD`, Postgres uses `DELETE … RETURNING`). This atomicity is what stops a callback from being reused. If you write your own store, keep this property.
 
-To use another database, such as Redis, implement `SessionStore`. Run the tests in `tests/store_conformance.rs` against your store to check that it behaves like the bundled ones.
+To use another database, such as Redis, implement `SessionStore`. For Back-Channel Logout, implement `put_logout` and `get_logouts` too (a key that expires after `expires_at`, and a read of several keys that is not served from a stale replica), and return true from `keeps_logout_markers`; without them the store works with the feature off, and `Bff::discover` refuses to turn it on. Run the tests in `tests/store_conformance.rs` against your store to check that it behaves like the bundled ones.
